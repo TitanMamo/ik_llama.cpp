@@ -345,39 +345,36 @@ static __device__ __forceinline__ void k2_i8_stage(
         }
         *(uint32_t *)(&sW[mt*(16*K2_I8_STRIDE) + out*K2_I8_STRIDE + k]) = packed;
     }
-    // ---- activations: 4 threads per token, 32 values each; per-iteration scale via warp shuffles
-    const int tok = tid >> 2;
-    const int q   = tid & 3;
-    const int gtok = t0 + tok;
-    const int kbase = it*K2_I8_BK + q*32;
-    float mx = 0.0f;
-    if (gtok < n) {
-        for (int c = 0; c < 32; ++c) {
-            mx = fmaxf(mx, fabsf(x[(kbase + c) + (size_t)gtok*(size_t)KIN]));
+    // ---- activations: ONE WARP PER TOKEN, 4 values per lane (coalesced float4).
+    // The previous form had 4 threads on the same token 128 B apart, so a warp-load
+    // touched 32 separate sectors instead of 4 -- 8x the traffic, and it dominated.
+    {
+        const int w  = tid >> 5;                      // warp 0..7
+        const int ln = tid & 31;
+        const int kbase = it*K2_I8_BK + ln*4;
+        #pragma unroll
+        for (int tt = 0; tt < K2_I8_TOK/8; ++tt) {    // 8 tokens per warp
+            const int tok  = tt*8 + w;
+            const int gtok = t0 + tok;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (gtok < n) v = *(const float4 *)(x + kbase + (size_t)gtok*(size_t)KIN);
+            float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, o));
+            const float d   = mx / 127.0f;
+            const float inv = d > 0.0f ? 1.0f/d : 0.0f;
+            int32_t q4 = 0, qs = 0;
+            if (gtok < n && d > 0.0f) {
+                const int a = __float2int_rn(v.x*inv), b = __float2int_rn(v.y*inv),
+                          c = __float2int_rn(v.z*inv), e = __float2int_rn(v.w*inv);
+                q4 = (a & 0xFF) | ((b & 0xFF) << 8) | ((c & 0xFF) << 16) | ((e & 0xFF) << 24);
+                qs = a + b + c + e;
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) qs += __shfl_xor_sync(0xFFFFFFFFu, qs, o);
+            *(int32_t *)(&sX[tok*K2_I8_STRIDE + ln*4]) = q4;
+            if (ln == 0) { sD[tok] = d; sQ[tok] = qs; }
         }
-    }
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
-    const float d   = mx / 127.0f;
-    const float inv = d > 0.0f ? 1.0f/d : 0.0f;
-    int32_t sq = 0;
-    int8_t * dst = &sX[tok*K2_I8_STRIDE + q*32];
-    if (gtok < n && d > 0.0f) {
-        for (int c = 0; c < 32; ++c) {
-            const int v8 = __float2int_rn(x[(kbase + c) + (size_t)gtok*(size_t)KIN]*inv);
-            dst[c] = (int8_t)v8;
-            sq += v8;
-        }
-    } else {
-        for (int c = 0; c < 32; ++c) {
-            dst[c] = 0;
-        }
-    }
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
-    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
-    if (q == 0) {
-        sD[tok] = d;
-        sQ[tok] = sq;
     }
 }
 
