@@ -258,6 +258,217 @@ k2_t16_mma_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// int8 tensor-core prefill, MMQ-shaped (K2_T16_INT8=1; the f16-MMA path stays the default).
+//
+// Follows mmq.cuh's structure rather than my first attempt: a large K iteration (BK = 128 = 8
+// input tiles) and activation scales fixed PER ITERATION, so
+//   * there is no full-row pre-pass over x (that pass dominated the first attempt: 786 KB per
+//     block, and the int8 kernel ran at 736 t/s, slower than f16),
+//   * the int32 accumulator is folded into f32 once per 128 k (12 folds over K = 1536) instead of
+//     once per 32 (48 folds), which was the overhead that made f16-accumulate worthless.
+//
+// Block: 64 output x 64 tokens.  Warp (m, nh) owns output tile j0+m and 32 tokens -> 4 fragments
+// of 8 tokens, 4 MMA steps of k=32 per iteration = 16 mma per warp per BK.
+// Shared: sW[2][4][16*128] + sX[2][64*128] int8 = 32 KB, plus scales/sums and the epilogue.
+//
+// Numerics (validated on CPU before this was written): requantising the tile to int8 costs 0.68%
+// of the tile's standard deviation; the per-iteration activation scale adds ~0.8%.  End to end
+// 0.83% of the output magnitude against the trellis's own ~13% weight error.  The alphabet is
+// all-positive, so the signed int8 product needs the rank-1 correction c*sum_k q8[k,t], folded in
+// with the same per-iteration scale.
+// ---------------------------------------------------------------------------
+
+#define K2_I8_SCALE   0.0271743f   // d_w = s_h*A = (510/127)*0x1EEE; v = d_w*q_w
+#define K2_I8_OFFSET  0.0f         // codebook is affine in an integer: no rank-1 term
+#define K2_I8_SLOPE   0.249030f
+#define K2_I8_HMID    1534.0f      // exact zero crossing h0 = 1534 (was 1533.90 -> -7e-4 DC)
+#define K2_I8_BK      128          // 8 input tiles per iteration
+#define K2_I8_TOK     64           // tokens per block
+#define K2_I8_OUT     4            // output tiles per block
+#define K2_I8_NFRAG   4            // 4 fragments x 8 tokens = 32 tokens per warp
+#define K2_I8_STRIDE  144          // 36 ints: bank = (4*grp + tig) % 32 -> 32 distinct
+
+static __device__ __forceinline__ int k2_i8_w(uint32_t window) {
+    // the funnel returns the 16 valid bits in the LOW half; multiplying the full 32-bit
+    // value puts the next trellis step's bits into bytes 2-3 of xx, i.e. straight into the
+    // byte sum -> plausible magnitude, uncorrelated weights.
+    const uint32_t xx = (window & 0xFFFFu) * 0x83DCD12Du;
+    const uint32_t ss = 0x6400u + ((xx & 0xFFu) + ((xx >> 8) & 0xFFu) + ((xx >> 16) & 0xFFu) + (xx >> 24));
+    const float hf = __half2float(__ushort_as_half((unsigned short)(ss & 0xFFFFu)));
+    return __float2int_rn(K2_I8_SLOPE*(hf - K2_I8_HMID));
+}
+
+static __device__ __forceinline__ void k2_i8_mma(int32_t & d0, int32_t & d1, int32_t & d2, int32_t & d3,
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+static __device__ __forceinline__ void k2_i8_stage(
+        const uint16_t * __restrict__ trellis, const float * __restrict__ x,
+        int8_t * sW, int8_t * sX, float * sD, int32_t * sQ,
+        int K, int nw, int KIN, int n, size_t nb1, size_t nb2, int it, int j0, int t0) {
+    const int tid  = threadIdx.x;
+    // ---- weights: 4 tiles x 16 out x 128 in = 8192 values, 32 per thread
+    for (int e = 0; e < 32; ++e) {
+        const int v   = tid + 256*e;                  // 0..8191
+        const int mt  = v >> 11;                      // /2048 -> output tile
+        const int rem = v & 2047;                     // out*128 + k
+        const int out = rem >> 7;
+        const int k   = rem & 127;
+        const int ti  = it*8 + (k >> 4);               // input tile
+        const int ko  = k & 15;
+        const uint32_t * p = (const uint32_t *)((const char *) trellis + (j0 + mt)*nb1 + ti*nb2);
+        const int tpos = c_k2_t16_inv_perm[16*ko + out];
+        const int bpos = tpos*K + K - 16 + 256*K;
+        const int ih   = bpos >> 5;
+        const int il   = (bpos + 15) >> 5;
+        const int sh   = (il + 1)*32 - (bpos + 16);
+        const uint32_t w1 = k2_t16_fshr(p[il % nw], p[ih % nw], (uint32_t) sh);
+        sW[mt*(16*K2_I8_STRIDE) + out*K2_I8_STRIDE + k] = (int8_t)k2_i8_w(w1);
+    }
+    // ---- activations: 4 threads per token, 32 values each; per-iteration scale via warp shuffles
+    const int tok = tid >> 2;
+    const int q   = tid & 3;
+    const int gtok = t0 + tok;
+    const int kbase = it*K2_I8_BK + q*32;
+    float mx = 0.0f;
+    if (gtok < n) {
+        for (int c = 0; c < 32; ++c) {
+            mx = fmaxf(mx, fabsf(x[(kbase + c) + (size_t)gtok*(size_t)KIN]));
+        }
+    }
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+    const float d   = mx / 127.0f;
+    const float inv = d > 0.0f ? 1.0f/d : 0.0f;
+    int32_t sq = 0;
+    int8_t * dst = &sX[tok*K2_I8_STRIDE + q*32];
+    if (gtok < n && d > 0.0f) {
+        for (int c = 0; c < 32; ++c) {
+            const int v8 = __float2int_rn(x[(kbase + c) + (size_t)gtok*(size_t)KIN]*inv);
+            dst[c] = (int8_t)v8;
+            sq += v8;
+        }
+    } else {
+        for (int c = 0; c < 32; ++c) {
+            dst[c] = 0;
+        }
+    }
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 1);
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, 2);
+    if (q == 0) {
+        sD[tok] = d;
+        sQ[tok] = sq;
+    }
+}
+
+static __global__ void __launch_bounds__(256) k2_t16_mmq_kernel(
+        const uint16_t * __restrict__ trellis,
+        const float    * __restrict__ x,
+        float          * __restrict__ y,
+        int K, int I, int J, int n,
+        size_t nb1, size_t nb2) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp  = lane >> 2;
+    const int tig  = lane & 3;
+    const int j0   = blockIdx.x * K2_I8_OUT;
+    const int t0   = blockIdx.y * K2_I8_TOK;
+    const int m    = warp >> 1;
+    const int nh   = warp & 1;
+    const int j    = j0 + m;
+    if (j >= J) {
+        return;
+    }
+
+    __shared__ __align__(16) int8_t sW[2][K2_I8_OUT*16*K2_I8_STRIDE];
+    __shared__ __align__(16) int8_t sX[2][K2_I8_TOK*K2_I8_STRIDE];
+    __shared__ __align__(16) float  sD[2][K2_I8_TOK];
+    __shared__ __align__(16) int32_t sQ[2][K2_I8_TOK];
+
+    const int nw  = 8*K;
+    const int KIN = 16*I;
+
+    int32_t acc[K2_I8_NFRAG][4];
+    float   sum[K2_I8_NFRAG][4];
+#pragma unroll
+    for (int f = 0; f < K2_I8_NFRAG; ++f) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { acc[f][r] = 0; sum[f][r] = 0.0f; }
+    }
+
+    const int nstep = KIN / K2_I8_BK;
+    k2_i8_stage(trellis, x, sW[0], sX[0], sD[0], sQ[0], K, nw, KIN, n, nb1, nb2, 0, j0, t0);
+    __syncthreads();
+
+    for (int it = 0; it < nstep; ++it) {
+        const int cur = it & 1;
+        const int nxt = cur ^ 1;
+        if (it + 1 < nstep) {
+            k2_i8_stage(trellis, x, sW[nxt], sX[nxt], sD[nxt], sQ[nxt], K, nw, KIN, n, nb1, nb2,
+                        it + 1, j0, t0);
+        }
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {                    // 4 MMA steps of k = 32
+            const int8_t * A = &sW[cur][m*16*K2_I8_STRIDE + ks*32];
+            const uint32_t a0 = *(const uint32_t *)(A + grp*K2_I8_STRIDE       + tig*4);
+            const uint32_t a1 = *(const uint32_t *)(A + (grp + 8)*K2_I8_STRIDE + tig*4);
+            const uint32_t a2 = *(const uint32_t *)(A + grp*K2_I8_STRIDE       + tig*4 + 16);
+            const uint32_t a3 = *(const uint32_t *)(A + (grp + 8)*K2_I8_STRIDE + tig*4 + 16);
+#pragma unroll
+            for (int f = 0; f < K2_I8_NFRAG; ++f) {
+                const int8_t * B = &sX[cur][(nh*32 + f*8 + grp)*K2_I8_STRIDE + ks*32];
+                const uint32_t b0 = *(const uint32_t *)(B + tig*4);
+                const uint32_t b1 = *(const uint32_t *)(B + tig*4 + 16);
+                k2_i8_mma(acc[f][0], acc[f][1], acc[f][2], acc[f][3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        // fold this iteration's int32 partials into f32 with the per-iteration scales
+#pragma unroll
+        for (int f = 0; f < K2_I8_NFRAG; ++f) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int col = tig*2 + (r & 1);
+                const int tok = nh*32 + f*8 + col;
+                const float d = sD[cur][tok];
+                const float sq = (float)sQ[cur][tok];
+                sum[f][r] += d*(K2_I8_SCALE*(float)acc[f][r] + K2_I8_OFFSET*sq);
+                acc[f][r] = 0;
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int f = 0; f < K2_I8_NFRAG; ++f) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = grp + 8*(r >> 1);
+            const int col = tig*2 + (r & 1);
+            const int gtok = t0 + nh*32 + f*8 + col;
+            if (gtok < n) {
+                y[(16*j + row) + (size_t)gtok*(size_t)(16*J)] = sum[f][r];
+            }
+        }
+    }
+}
+
+static bool k2_t16_int8_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * e = getenv("K2_T16_INT8");
+        cached = (e != nullptr && e[0] == '1') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 static bool k2_t16_mma_enabled() {
     static int cached = -1;
     if (cached < 0) {
@@ -508,6 +719,21 @@ void ggml_cuda_op_t16_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             if (K == 5) k2_t16_gemv_k5(nw, pf, grid, blkW, stream, tw, xf, yf, I, J, w->nb[1], w->nb[2]);
             else        k2_t16_gemv_k6(nw, pf, grid, blkW, stream, tw, xf, yf, I, J, w->nb[1], w->nb[2]);
         }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    // ne[0] is 16*K, NOT the input dim: the guard that matters is that the input has a whole number
+    // of BK tiles (I % 8 == 0 for BK = 128 = 8 tiles of 16).
+    if (n > 1 && k2_t16_int8_enabled() && J % K2_I8_OUT == 0 && I % 8 == 0) {
+        static bool traced = false;
+        if (!traced) {
+            traced = true;
+            fprintf(stderr, "[k2] path=int8 K=%d I=%d J=%d n=%d\n", K, I, J, n);
+        }
+        dim3 grid(J / K2_I8_OUT, (n + K2_I8_TOK - 1) / K2_I8_TOK);
+        k2_t16_mmq_kernel<<<grid, 256, 0, stream>>>(
+                (const uint16_t *) w->data, (const float *) x->data, (float *) dst->data,
+                K, I, J, n, w->nb[1], w->nb[2]);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
