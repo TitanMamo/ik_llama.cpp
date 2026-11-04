@@ -314,23 +314,36 @@ static __device__ __forceinline__ void k2_i8_stage(
         int8_t * sW, int8_t * sX, float * sD, int32_t * sQ,
         int K, int nw, int KIN, int n, size_t nb1, size_t nb2, int it, int j0, int t0) {
     const int tid  = threadIdx.x;
-    // ---- weights: 4 tiles x 16 out x 128 in = 8192 values, 32 per thread
-    for (int e = 0; e < 32; ++e) {
-        const int v   = tid + 256*e;                  // 0..8191
-        const int mt  = v >> 11;                      // /2048 -> output tile
-        const int rem = v & 2047;                     // out*128 + k
-        const int out = rem >> 7;
-        const int k   = rem & 127;
-        const int ti  = it*8 + (k >> 4);               // input tile
-        const int ko  = k & 15;
+    // ---- weights: 4 tiles x 16 out x 128 in = 8192 values.
+    // One thread owns a QUAD of 4 consecutive k for one out: the 4 codebook lookups share
+    // the pointer and the tile index, and the 4 int8 values go out as ONE 32-bit store.
+    // A warp then writes 128 consecutive bytes (conflict-free); the previous form did 32
+    // byte-stores strided by K2_I8_STRIDE, i.e. 8-way bank conflicts on every write.
+    for (int e = 0; e < 8; ++e) {
+        const int v    = tid + 256*e;                 // 0..2047
+        const int mt   = v >> 9;                      // /512 -> output tile
+        const int rem  = v & 511;                     // out*32 + quad
+        const int out  = rem >> 5;
+        const int qd   = rem & 31;                    // k quad 0..31
+        const int k    = qd*4;
+        const int ti   = it*8 + (qd >> 2);            // input tile (4 quads per 16-k tile)
+        const int ko   = (qd & 3)*4;                  // k within that tile
         const uint32_t * p = (const uint32_t *)((const char *) trellis + (j0 + mt)*nb1 + ti*nb2);
-        const int tpos = c_k2_t16_inv_perm[16*ko + out];
-        const int bpos = tpos*K + K - 16 + 256*K;
-        const int ih   = bpos >> 5;
-        const int il   = (bpos + 15) >> 5;
-        const int sh   = (il + 1)*32 - (bpos + 16);
-        const uint32_t w1 = k2_t16_fshr(p[il % nw], p[ih % nw], (uint32_t) sh);
-        sW[mt*(16*K2_I8_STRIDE) + out*K2_I8_STRIDE + k] = (int8_t)k2_i8_w(w1);
+        const int bbase = 256*K - 16 + K;
+        uint32_t packed = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int tpos = c_k2_t16_inv_perm[16*(ko + j) + out];
+            const int bpos = tpos*K + bbase;
+            const int ih   = bpos >> 5;
+            const int il   = (bpos + 15) >> 5;
+            const int sh   = (il + 1)*32 - (bpos + 16);
+            int ilw = il; if (ilw >= nw) ilw -= nw; if (ilw >= nw) ilw -= nw;
+            int ihw = ih; if (ihw >= nw) ihw -= nw; if (ihw >= nw) ihw -= nw;
+            const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
+            packed |= (uint32_t)(uint8_t)(int8_t)k2_i8_w(w1) << (8*j);
+        }
+        *(uint32_t *)(&sW[mt*(16*K2_I8_STRIDE) + out*K2_I8_STRIDE + k]) = packed;
     }
     // ---- activations: 4 threads per token, 32 values each; per-iteration scale via warp shuffles
     const int tok = tid >> 2;
