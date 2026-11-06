@@ -533,6 +533,10 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
     int first = npt*ith;
     int last  = std::min(first + npt, nr);
 
+    // optional per-ne0 scales (see ggml_hadamard_scaled): src[1] before, src[2] after
+    const float * s_in  = dst->src[1] != nullptr ? (const float *) dst->src[1]->data : nullptr;
+    const float * s_out = dst->src[2] != nullptr ? (const float *) dst->src[2]->data : nullptr;
+
     if (src->type == GGML_TYPE_F32) {
         for (int ir = first; ir < last; ++ir) {
             int i3 = ir / (dst->ne[1] * dst->ne[2] * nc);
@@ -543,7 +547,9 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
             auto x = (const float *)((const char *)src->data + i3*src->nb[3] + i2*src->nb[2] + i1*src->nb[1]) + ic*nh;
             auto y = (      float *)((      char *)dst->data + i3*dst->nb[3] + i2*dst->nb[2] + i1*dst->nb[1]) + ic*nh;
             std::memcpy(y, x, nh*sizeof(float));
+            if (s_in != nullptr) { for (int i = 0; i < nh; ++i) y[i] *= s_in[ic*nh + i]; }
             fast_ht(nh, y);
+            if (s_out != nullptr) { for (int i = 0; i < nh; ++i) y[i] *= s_out[ic*nh + i]; }
         }
         return;
     }
