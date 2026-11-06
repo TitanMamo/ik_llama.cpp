@@ -39,6 +39,14 @@ static __device__ __forceinline__ void load_tiles_k2(
     const uint32_t * ta = (const uint32_t *)(x + (2*blk    )*g_k2_nb2);
     const uint32_t * tb = (const uint32_t *)(x + (2*blk + 1)*g_k2_nb2);
 
+    // inv_perm lives in __constant__ memory, but every lane here indexes a DIFFERENT
+    // entry, and the constant cache serialises divergent reads.  Stage it in smem.
+    __shared__ uint8_t sPerm[256];
+    if (threadIdx.x + threadIdx.y*WARP_SIZE < 256) {
+        sPerm[threadIdx.x + threadIdx.y*WARP_SIZE] = c_k2_t16_inv_perm[threadIdx.x + threadIdx.y*WARP_SIZE];
+    }
+    __syncthreads();
+
     #pragma unroll
     for (int i0 = 0; i0 < mmq_y; i0 += nwarps * WARP_SIZE/qstep) {
         int i = i0 + threadIdx.y*(WARP_SIZE/qstep) + threadIdx.x/qstep;
@@ -55,7 +63,7 @@ static __device__ __forceinline__ void load_tiles_k2(
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int k    = 4*q + j;
-                    const int tpos = c_k2_t16_inv_perm[16*k + ir];
+                    const int tpos = sPerm[16*k + ir];
                     const int bpos = tpos*K + (K - 16) + 256*K;
                     const int ih   = bpos >> 5;
                     const int il   = (bpos + 15) >> 5;
