@@ -171,6 +171,13 @@ static __device__ __forceinline__ void k2_t16_mma_stage(
     }
 }
 
+static __device__ __forceinline__ float k2_acc_f(float v) { return v; }
+static __device__ __forceinline__ float k2_acc_f(half v)  { return __half2float(v); }
+
+// FACCH: accumulate in f16 (HMMA.16816.F16, 2x the F32-accumulate rate on GeForce) and
+// store the epilogue through a half shared tile.  Also drops the accumulator from 32 to 16
+// registers per thread, which is what caps this kernel at 3 blocks/SM.
+template <bool FACCH>
 static __global__ void __launch_bounds__(32*K2_T16_MMA_WARPS)
 k2_t16_mma_kernel(
         const uint16_t * __restrict__ trellis,
@@ -197,7 +204,8 @@ k2_t16_mma_kernel(
     // f16-with-f32-accumulate ceiling.
     __shared__ __align__(16) half sA[2][K2_T16_MMA_M][16*24];
     __shared__ __align__(16) half sX[2][K2_T16_MMA_TOKENS][24];
-    __shared__ __align__(16) float sY[K2_T16_MMA_WARPS][256];   // per-warp epilogue tile
+    using acc_t = typename std::conditional<FACCH, half, float>::type;
+    __shared__ __align__(16) acc_t sY[K2_T16_MMA_WARPS][256];   // per-warp epilogue tile
 
     const int nw = 8*K;
     const int tok_base = t0 + nh*64;
@@ -205,10 +213,10 @@ k2_t16_mma_kernel(
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa;
     wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[K2_T16_MMA_NFRAG];
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float>              fc[K2_T16_MMA_NFRAG];
+    wmma::fragment<wmma::accumulator, 16, 16, 16, acc_t>              fc[K2_T16_MMA_NFRAG];
 #pragma unroll
     for (int f = 0; f < K2_T16_MMA_NFRAG; ++f) {
-        wmma::fill_fragment(fc[f], 0.0f);
+        wmma::fill_fragment(fc[f], acc_t(0));
     }
 
     k2_t16_mma_stage(trellis, x, &sA[0][0][0], &sX[0][0][0], K, I, n, nb1, nb2, 0, j0, t0, tid, nw);
@@ -235,7 +243,7 @@ k2_t16_mma_kernel(
     }
 
     if (ntok > 0) {
-        float * sYw = sY[warp];
+        acc_t * sYw = sY[warp];
 #pragma unroll
         for (int f = 0; f < K2_T16_MMA_NFRAG; ++f) {
             if (f*16 >= ntok) {
@@ -250,7 +258,7 @@ k2_t16_mma_kernel(
                 const int mm  = idx >> 4;
                 const int t   = idx & 15;
                 if (t < ftok) {
-                    y[(16*j + mm) + (size_t)(tok_base + f*16 + t)*(size_t)(16*J)] = sYw[idx];
+                    y[(16*j + mm) + (size_t)(tok_base + f*16 + t)*(size_t)(16*J)] = k2_acc_f(sYw[idx]);
                 }
             }
             __syncwarp();
@@ -474,6 +482,15 @@ static bool k2_t16_int8_enabled() {
     static int cached = -1;
     if (cached < 0) {
         const char * e = getenv("K2_T16_INT8");
+        cached = (e != nullptr && e[0] == '1') ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static bool k2_t16_f16acc_enabled() {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * e = getenv("K2_T16_F16ACC");
         cached = (e != nullptr && e[0] == '1') ? 1 : 0;
     }
     return cached != 0;
@@ -747,10 +764,21 @@ void ggml_cuda_op_t16_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (n > 1 && k2_t16_mma_enabled() && k2_t16_f16acc_enabled()) {
+        static bool traced_acc = false;
+        if (!traced_acc) { traced_acc = true; fprintf(stderr, "[k2] path=mma-f16acc K=%d n=%d\n", K, n); }
+        dim3 grid((J + K2_T16_MMA_M - 1) / K2_T16_MMA_M,
+                  (n + K2_T16_MMA_TOKENS - 1) / K2_T16_MMA_TOKENS);
+        k2_t16_mma_kernel<true><<<grid, 32*K2_T16_MMA_WARPS, 0, stream>>>(
+                (const uint16_t *) w->data, (const float *) x->data, (float *) dst->data,
+                K, I, J, n, w->nb[1], w->nb[2]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (n > 1 && k2_t16_mma_enabled()) {
         dim3 grid((J + K2_T16_MMA_M - 1) / K2_T16_MMA_M,
                   (n + K2_T16_MMA_TOKENS - 1) / K2_T16_MMA_TOKENS);
-        k2_t16_mma_kernel<<<grid, 32*K2_T16_MMA_WARPS, 0, stream>>>(
+        k2_t16_mma_kernel<false><<<grid, 32*K2_T16_MMA_WARPS, 0, stream>>>(
                 (const uint16_t *) w->data, (const float *) x->data, (float *) dst->data,
                 K, I, J, n, w->nb[1], w->nb[2]);
         CUDA_CHECK(cudaGetLastError());
