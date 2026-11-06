@@ -1092,7 +1092,24 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         GGML_ASSERT(cur->ne[0] == in);
         struct ggml_tensor * x = cur->type == GGML_TYPE_F32 ? cur : ggml_cast(ctx0, cur, GGML_TYPE_F32);
         x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, k2->su, nullptr);   // H_k(x * su)
-        x = ggml_t16_matmul(ctx0, w, x);                     // z = w_rot^T x'
+        // For a prefill-sized batch, decode the trellis ONCE into a dense f16 matrix and run
+        // an ordinary f16 matmul: the decode is per-weight work that otherwise repeats per
+        // 128-token tile.  The buffer is per tensor (the graph allocator reuses it), and f16
+        // is the decode's native output, so this is exact.
+        {
+            static int decode_on = -1;
+            if (decode_on < 0) { const char * e = getenv("K2_T16_DECODE"); decode_on = (e && e[0] == '0') ? 0 : 1; }
+            static bool traced_dec = false;
+            if (!traced_dec) { traced_dec = true;
+                fprintf(stderr, "[k2 graph] decode_on=%d n=%lld -> %s\n", decode_on, (long long) x->ne[1],
+                        (decode_on && x->ne[1] >= 128) ? "DECODE+Q8_0" : "t16_matmul"); }
+            if (decode_on && x->ne[1] >= 128) {
+                struct ggml_tensor * w16 = ggml_k2_decode(ctx0, w);
+                x = ggml_mul_mat(ctx0, w16, x);              // z = w_rot^T x'
+            } else {
+                x = ggml_t16_matmul(ctx0, w, x);             // z = w_rot^T x'
+            }
+        }
         x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, nullptr, k2->sv);   // H_n(z) * sv
         GGML_ASSERT(x->ne[0] == out && x->ne[1] == cur->ne[1]);
         return x;

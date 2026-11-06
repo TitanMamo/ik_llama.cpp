@@ -4709,7 +4709,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "T16_EMBED_GET_ROWS",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -4841,7 +4841,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6708,6 +6708,24 @@ struct ggml_tensor * ggml_hadamard(
 
     result->op_params[0] = n;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_k2_decode(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * trellis) {
+    GGML_ASSERT(trellis->type == GGML_TYPE_I16);
+    GGML_ASSERT(trellis->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(trellis));
+    GGML_ASSERT(trellis->ne[0] % 16 == 0);
+
+    // Q8_0: the trellis values are already a global-scale int8 alphabet, so a Q8_0 block
+    // (int8 + fp16 scale) reproduces them exactly as well as the trellis does, at
+    // 1.06 B/weight -- half of f16 -- and lets the fork's stock MMQ do the matmul.
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0,
+            16*trellis->ne[2], 16*trellis->ne[1]);
+    result->op     = GGML_OP_K2_DECODE;
+    result->src[0] = trellis;
     return result;
 }
 
@@ -27107,6 +27125,10 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             {
                 iqk_t16_matmul(tensor, params->ith, params->nth);
             } break;
+        case GGML_OP_K2_DECODE:
+            {
+                GGML_ABORT("k2_decode: not implemented on CPU");
+            } break;
         case GGML_OP_T16_MUL_MAT_ID:
             {
                 iqk_t16_mul_mat_id(tensor, params->ith, params->nth);
@@ -28068,6 +28090,7 @@ static void ggml_compute_backward(struct ggml_context * ctx, struct ggml_tensor 
             {
                 GGML_ABORT("fatal error"); // TODO: implement
             }
+        case GGML_OP_K2_DECODE:
         case GGML_OP_T16_MATMUL:
             {
                 GGML_ABORT("fatal error"); // inference only

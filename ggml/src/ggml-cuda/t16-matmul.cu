@@ -479,6 +479,71 @@ static __global__ void __launch_bounds__(256) k2_t16_mmq_kernel(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Decode a trellis payload into a dense F16 matrix [in, out].
+//
+// This is the amortisation lever: the trellis decode is per weight, but it only has to
+// happen ONCE per matmul call, not once per 128-token tile.  Materialising f16 (the
+// decode's native output, so this is exact) lets an ordinary f16 matmul run on it.
+// Memory is per tensor, not per model: the graph allocator reuses the buffer as soon as
+// the following matmul has consumed it.
+// ---------------------------------------------------------------------------
+static __global__ void k2_decode_kernel(
+        const uint16_t * __restrict__ trellis, char * __restrict__ dst,
+        int K, int I, int J, size_t nb1, size_t nb2) {
+    const int ti = blockIdx.x;                  // input tile
+    const int j0 = blockIdx.y * 4;              // 4 output tiles per block-row (ILP)
+    const int t  = threadIdx.x;                 // 16 k x 16 rows
+    const int k  = t & 15;
+    const int ir = t >> 4;
+
+    // The index triple depends only on (k, ir), so it is computed ONCE for all four tiles
+    // instead of once per weight -- this was the dominant per-weight cost.
+    const int nw   = 8*K;
+    const int tpos = c_k2_t16_inv_perm[16*k + ir];
+    const int bpos = tpos*K + (K - 16) + 256*K;
+    const int ih   = bpos >> 5;
+    const int il   = (bpos + 15) >> 5;
+    const int sh   = (il + 1)*32 - (bpos + 16);
+    int ilw = il; if (ilw >= nw) ilw -= nw; if (ilw >= nw) ilw -= nw;
+    int ihw = ih; if (ihw >= nw) ihw -= nw; if (ihw >= nw) ihw -= nw;
+
+    const int in    = 16*ti + k;
+    const int nblk  = 16*I/32;                  // Q8_0 blocks per row
+    const int kk    = in & 31;
+
+    #pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+        const int j = j0 + jj;
+        if (j >= J) break;
+        const uint32_t * p = (const uint32_t *)((const char *) trellis + (size_t) j*nb1 + (size_t) ti*nb2);
+        const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
+        // the trellis alphabet is affine in an integer: int8 = (bs - 510)/s_h
+        const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
+        const int bs = (xx & 0xFFu) + ((xx >> 8) & 0xFFu) + ((xx >> 16) & 0xFFu) + (xx >> 24);
+        int qw = __float2int_rn(0.2490196f*bs - 127.0f);
+        qw = max(-127, min(127, qw));
+
+        const int out = 16*j + ir;
+        block_q8_0 * blk = (block_q8_0 *) dst + (size_t) out*nblk + (size_t)(in >> 5);
+        blk->qs[kk] = (int8_t) qw;
+        if (kk == 0) blk->d = __float2half(0.0271743f);
+    }
+}
+
+void ggml_cuda_op_k2_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * w = dst->src[0];
+    const int K = (int) w->ne[0] / 16;
+    const int I = (int) w->ne[2];
+    const int J = (int) w->ne[1];
+    cudaStream_t stream = ctx.stream();
+    dim3 grid(I, (J + 3) / 4);
+    k2_decode_kernel<<<grid, 256, 0, stream>>>(
+            (const uint16_t *) w->data, (char *) dst->data, K, I, J, w->nb[1], w->nb[2]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool k2_t16_int8_enabled() {
     static int cached = -1;
     if (cached < 0) {

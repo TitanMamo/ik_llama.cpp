@@ -3778,6 +3778,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_T16_MATMUL:
             ggml_cuda_op_t16_matmul(ctx, dst);
             break;
+        case GGML_OP_K2_DECODE:
+            ggml_cuda_op_k2_decode(ctx, dst);
+            break;
         case GGML_OP_T16_MUL_MAT_ID:
             ggml_cuda_op_t16_mul_mat_id(ctx, dst);
             break;
@@ -5172,6 +5175,15 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
             if (w->type != GGML_TYPE_I16 || s->type != GGML_TYPE_F16 || i->type != GGML_TYPE_I32) return false;
             if (!ggml_is_contiguous(w) || !ggml_is_contiguous(s) || !ggml_is_contiguous(i)) return false;
             if (op->type != GGML_TYPE_F32 || s->ne[0] != 256 || s->ne[2] != 1) return false;
+            return true;
+        }
+        case GGML_OP_K2_DECODE: {
+            const ggml_tensor * w = op->src[0];
+            if (w->type != GGML_TYPE_I16 || !ggml_is_contiguous(w) || w->ne[3] != 1) return false;
+            const int K = (int) w->ne[0] / 16;
+            if (K < 2 || K > 6 || (int) w->ne[0] != 16*K) return false;
+            if (op->type != GGML_TYPE_Q8_0) return false;
+            if (op->ne[0] != 16*w->ne[2] || op->ne[1] != 16*w->ne[1]) return false;
             return true;
         }
         case GGML_OP_T16_MATMUL: {

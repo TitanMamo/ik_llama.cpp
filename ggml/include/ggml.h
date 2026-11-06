@@ -734,6 +734,7 @@ extern "C" {
         GGML_OP_T16_MATMUL,
         GGML_OP_T16_MUL_MAT_ID,
         GGML_OP_T16_EMBED_GET_ROWS,
+        GGML_OP_K2_DECODE,
 
         GGML_OP_COUNT,
     };
@@ -1166,6 +1167,13 @@ extern "C" {
     // Hadamard transform with optional per-ne0 scales applied before and/or after the
     // transform: s_out ? s_out * H(a * s_in) : H(a * s_in).  Fusing the two channel
     // scales into the rotations removes two kernels per matmul.
+    // Decode a K2 trellis payload into a dense F16 matrix [in, out].
+    // Used to amortise the trellis decode over a whole prefill batch: the weights are
+    // decoded once, then an ordinary f16 matmul runs on them.
+    GGML_API struct ggml_tensor * ggml_k2_decode(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * trellis);
+
     GGML_API struct ggml_tensor * ggml_hadamard_scaled(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
