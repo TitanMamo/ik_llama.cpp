@@ -65,8 +65,11 @@ static __device__ __forceinline__ void load_tiles_k2(
                     const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
                     // k2_t16_mul1 returns the decoded VALUE v (~+-3.45); the int8
                     // requantisation is simply q = v / d_w with d_w = 0.0271743.
-                    const float v  = k2_t16_mul1((uint16_t)(w1 & 0xFFFFu));
-                    int qw = __float2int_rn(v * 36.7999f);
+                    // q is affine in the byte-sum, so the fp16 codebook step is unnecessary:
+                    // v = A*(bs-510), d_w = s_h*A  =>  q = (bs-510)/s_h with s_h = 4.015748.
+                    const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
+                    const int bs = (xx & 0xFFu) + ((xx >> 8) & 0xFFu) + ((xx >> 16) & 0xFFu) + (xx >> 24);
+                    int qw = __float2int_rn(0.2490196f*bs - 127.0f);
                     qw = max(-127, min(127, qw));
                     packed |= (uint32_t)(uint8_t)(int8_t)qw << (8*j);
                 }
