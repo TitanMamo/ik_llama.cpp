@@ -513,11 +513,24 @@ static __global__ void k2_decode_kernel(
     const int nblk  = 16*I/32;                  // Q8_0 blocks per row
     const int kk    = in & 31;
 
+    // Stage the four tiles' raw words in smem: they are 4x8K words total (<= 768 B) and
+    // every thread reads from them, so the global gathers leave the hot loop entirely.
+    __shared__ uint32_t sW[4*48];
+    {
+        const int nt = 4*nw;
+        for (int idx = threadIdx.x; idx < nt; idx += blockDim.x) {
+            const int jj = idx / nw, w = idx - jj*nw;
+            const int j  = j0 + jj;
+            if (j < J) sW[idx] = *((const uint32_t *)((const char *) trellis + (size_t) j*nb1 + (size_t) ti*nb2) + w);
+        }
+    }
+    __syncthreads();
+
     #pragma unroll
     for (int jj = 0; jj < 4; ++jj) {
         const int j = j0 + jj;
         if (j >= J) break;
-        const uint32_t * p = (const uint32_t *)((const char *) trellis + (size_t) j*nb1 + (size_t) ti*nb2);
+        const uint32_t * p = &sW[jj*nw];
         const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
         // the trellis alphabet is affine in an integer: int8 = (bs - 510)/s_h
         const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
