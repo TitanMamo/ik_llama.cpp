@@ -41,40 +41,61 @@ static __device__ __forceinline__ void load_tiles_k2(
 
     // inv_perm lives in __constant__ memory, but every lane here indexes a DIFFERENT
     // entry, and the constant cache serialises divergent reads.  Stage it in smem.
-    __shared__ uint8_t sPerm[256];
-    if (threadIdx.x + threadIdx.y*WARP_SIZE < 256) {
-        sPerm[threadIdx.x + threadIdx.y*WARP_SIZE] = c_k2_t16_inv_perm[threadIdx.x + threadIdx.y*WARP_SIZE];
+    __shared__ uint32_t sIdx[256];   // (ir,k) -> il | ih<<6 | sh<<12, precomputed per K
+    // Raw words of the two 16-row bands this iteration covers (8 bands per 128-row block).
+    // Every band-tile (8K words) is shared by all 16 rows of its band, so decoding straight
+    // from global re-issued ~16x more loads than there are words.
+    __shared__ uint32_t sW[2*16*48];              // 6 KB, sized for K = 6
+
+    {
+        const int t = threadIdx.x + threadIdx.y*WARP_SIZE;
+        if (t < 256) {
+            const int ir = t >> 4, k = t & 15;
+            const int tpos = c_k2_t16_inv_perm[16*k + ir];
+            const int bpos = tpos*K + (K - 16) + 256*K;
+            const int ih = (bpos >> 5) % nw;
+            const int il = ((bpos + 15) >> 5) % nw;
+            const int sh = (((bpos + 15) >> 5) + 1)*32 - (bpos + 16);
+            sIdx[t] = (uint32_t)(il | (ih << 6) | (sh << 12));
+        }
     }
-    __syncthreads();
 
     #pragma unroll
     for (int i0 = 0; i0 < mmq_y; i0 += nwarps * WARP_SIZE/qstep) {
+        const int band0 = i0 >> 4;                // first of the two bands in this step
+        {
+            const int nitems = 2*16*nw;
+            for (int idx = threadIdx.x + threadIdx.y*WARP_SIZE; idx < nitems; idx += nwarps*WARP_SIZE) {
+                const int tile = idx / nw;
+                const int w    = idx - tile*nw;
+                const int bd   = tile >> 4;       // 0..1 within this step
+                const int ti   = tile & 15;
+                sW[idx] = *((const uint32_t *)((const char *) x + (band0 + bd)*(stride*16)
+                                                                  + (2*kbx0 + ti)*g_k2_nb2) + w);
+            }
+        }
+        __syncthreads();
+
         int i = i0 + threadIdx.y*(WARP_SIZE/qstep) + threadIdx.x/qstep;
         if (need_check) i = min(i, i_max);
 
         const int ir = i & 15;
+        const int lb = (i - i0) >> 4;             // band within this step (0 or 1)
         uint32_t r[8];
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            const uint32_t * p = (half == 0 ? ta : tb) + ((i - ir) >> 4) * (stride * 4);
+            const uint32_t * p = &sW[(lb*16 + 2*kqsx + half)*nw];
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 uint32_t packed = 0;
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int k    = 4*q + j;
-                    const int tpos = sPerm[16*k + ir];
-                    const int bpos = tpos*K + (K - 16) + 256*K;
-                    const int ih   = bpos >> 5;
-                    const int il   = (bpos + 15) >> 5;
-                    const int sh   = (il + 1)*32 - (bpos + 16);
-                    int ilw = il; if (ilw >= nw) ilw -= nw; if (ilw >= nw) ilw -= nw;
-                    int ihw = ih; if (ihw >= nw) ihw -= nw; if (ihw >= nw) ihw -= nw;
+                    const int k   = 4*q + j;
+                    const uint32_t ix = sIdx[ir*16 + k];
+                    const int ilw = (int)(ix & 63);
+                    const int ihw = (int)((ix >> 6) & 63);
+                    const int sh  = (int)(ix >> 12);
                     const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
-                    // k2_t16_mul1 returns the decoded VALUE v (~+-3.45); the int8
-                    // requantisation is simply q = v / d_w with d_w = 0.0271743.
-                    // q is affine in the byte-sum, so the fp16 codebook step is unnecessary:
-                    // v = A*(bs-510), d_w = s_h*A  =>  q = (bs-510)/s_h with s_h = 4.015748.
                     const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
                     const int bs = (xx & 0xFFu) + ((xx >> 8) & 0xFFu) + ((xx >> 16) & 0xFFu) + (xx >> 24);
                     int qw = __float2int_rn(0.2490196f*bs - 127.0f);
@@ -86,10 +107,7 @@ static __device__ __forceinline__ void load_tiles_k2(
         }
         #pragma unroll
         for (int q = 0; q < 8; ++q) x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + 8*kqsx + q] = r[q];
-        if (i == 0 && kqsx == 0 && threadIdx.y == 0 && kbx0 == 0 && blockIdx.x == 0) {
-            printf("[k2 dump] r=%08x %08x %08x %08x | %08x %08x %08x %08x\n",
-                   r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
-        }
+        __syncthreads();   // sW is overwritten by the next iteration's staging
         // one scale per 32-column block (8 per row), all the same global d_w
         #pragma unroll
         for (int sd = 0; sd < 8; ++sd) x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + sd] = 0.0271743f;
