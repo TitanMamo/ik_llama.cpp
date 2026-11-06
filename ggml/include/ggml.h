@@ -1163,6 +1163,16 @@ extern "C" {
             struct ggml_tensor  * b);
 
     // Source may be F32, F16, or a supported quantized type; output is always F32.
+    // Hadamard transform with optional per-ne0 scales applied before and/or after the
+    // transform: s_out ? s_out * H(a * s_in) : H(a * s_in).  Fusing the two channel
+    // scales into the rotations removes two kernels per matmul.
+    GGML_API struct ggml_tensor * ggml_hadamard_scaled(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n,
+        struct ggml_tensor  * s_in,
+        struct ggml_tensor  * s_out);
+
     GGML_API struct ggml_tensor * ggml_hadamard(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

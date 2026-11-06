@@ -30,7 +30,8 @@ static __device__ __forceinline__ void hadamard_butterfly(float * ys, int tid, f
 
 template <int nh>
 static __global__ void hadamard_f32(const char * src, char * dst, int ne0,
-        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3) {
+        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3,
+        const float * __restrict__ s_in, const float * __restrict__ s_out) {
 
     constexpr float ksqrt2 = 0.707106781f;
     const int nc  = ne0/nh;
@@ -44,16 +45,24 @@ static __global__ void hadamard_f32(const char * src, char * dst, int ne0,
     const float * x = (const float *)((const char *)src + i1*nb01 + i2*nb02 + i3*nb03) + ic*nh;
           float * y = (      float *)((const char *)dst + i1*nb1  + i2*nb2  + i3*nb3)  + ic*nh;
 
+    const int soff = ic*nh + 2*tid;
+    float a0 = x[2*tid+0];
+    float a1 = x[2*tid+1];
+    if (s_in != nullptr) { a0 *= s_in[soff]; a1 *= s_in[soff+1]; }
+
     __shared__ float ys[nh];
-    ys[2*tid+0] = x[2*tid+0] + x[2*tid+1];
-    ys[2*tid+1] = x[2*tid+0] - x[2*tid+1];
+    ys[2*tid+0] = a0 + a1;
+    ys[2*tid+1] = a0 - a1;
     float scale = ksqrt2;
 
     hadamard_butterfly<nh>(ys, tid, scale);
 
     __syncthreads();
-    y[2*tid+0] = ys[2*tid+0] * scale;
-    y[2*tid+1] = ys[2*tid+1] * scale;
+    float o0 = ys[2*tid+0] * scale;
+    float o1 = ys[2*tid+1] * scale;
+    if (s_out != nullptr) { o0 *= s_out[soff]; o1 *= s_out[soff+1]; }
+    y[2*tid+0] = o0;
+    y[2*tid+1] = o1;
 }
 
 template <int nh>
@@ -179,18 +188,21 @@ static __global__ void hadamard_f32_loop(const char * src, char * dst, int ne0,
 }
 
 static void hadamard_f32_cuda(int nh, const char * x, char * y, int ne0, int ne1, int ne2, int ne3,
-        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3, cudaStream_t stream) {
+        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3,
+        const float * s_in, const float * s_out, cudaStream_t stream) {
     int nc = ne0/nh;
     int nrows = nc*ne1;
     dim3 num_blocks = dim3(nrows, ne2, ne3);
     switch (nh) {
-        case  64: hadamard_f32< 64><<<num_blocks,  32, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
-        case 128: hadamard_f32<128><<<num_blocks,  64, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
-        case 256: hadamard_f32<256><<<num_blocks, 128, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
-        case 512: hadamard_f32<512><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
-        case 1024: hadamard_f32<1024><<<num_blocks, 512, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
-        case 2048: hadamard_f32_loop<2048><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
-        case 4096: hadamard_f32_loop<4096><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
+        case  64: hadamard_f32< 64><<<num_blocks,  32, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
+        case 128: hadamard_f32<128><<<num_blocks,  64, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
+        case 256: hadamard_f32<256><<<num_blocks, 128, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
+        case 512: hadamard_f32<512><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
+        case 1024: hadamard_f32<1024><<<num_blocks, 512, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
+        case 2048: GGML_ASSERT(s_in == nullptr && s_out == nullptr);
+                   hadamard_f32_loop<2048><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
+        case 4096: GGML_ASSERT(s_in == nullptr && s_out == nullptr);
+                   hadamard_f32_loop<4096><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3); break;
         default: GGML_ABORT("Unsupported Hadamard block size");
     }
 }
@@ -235,9 +247,13 @@ void ggml_cuda_op_hadamard(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
     if (src->type == GGML_TYPE_F32) {
+        // optional per-ne0 scales: src[1] applied before the transform, src[2] after
+        const float * s_in  = dst->src[1] != nullptr ? (const float *) dst->src[1]->data : nullptr;
+        const float * s_out = dst->src[2] != nullptr ? (const float *) dst->src[2]->data : nullptr;
         hadamard_f32_cuda(nh, (const char *)src->data, (char *)dst->data,
                 src->ne[0], src->ne[1], src->ne[2], src->ne[3],
-                src->nb[1], src->nb[2], src->nb[3], dst->nb[1], dst->nb[2], dst->nb[3], stream);
+                src->nb[1], src->nb[2], src->nb[3], dst->nb[1], dst->nb[2], dst->nb[3],
+                s_in, s_out, stream);
         return;
     }
 

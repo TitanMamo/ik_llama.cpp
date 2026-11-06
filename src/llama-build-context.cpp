@@ -1091,11 +1091,9 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         const int64_t out = w->ne[1]*16;
         GGML_ASSERT(cur->ne[0] == in);
         struct ggml_tensor * x = cur->type == GGML_TYPE_F32 ? cur : ggml_cast(ctx0, cur, GGML_TYPE_F32);
-        x = ggml_mul      (ctx0, x, k2->su);                 // x * su
-        x = ggml_hadamard (ctx0, x, (int) k2->block_size);   // H_k(x * su)
+        x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, k2->su, nullptr);   // H_k(x * su)
         x = ggml_t16_matmul(ctx0, w, x);                     // z = w_rot^T x'
-        x = ggml_hadamard (ctx0, x, (int) k2->block_size);   // H_n(z)
-        x = ggml_mul      (ctx0, x, k2->sv);                 // H_n(z) * sv
+        x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, nullptr, k2->sv);   // H_n(z) * sv
         GGML_ASSERT(x->ne[0] == out && x->ne[1] == cur->ne[1]);
         return x;
     }

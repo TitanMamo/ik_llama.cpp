@@ -6711,6 +6711,20 @@ struct ggml_tensor * ggml_hadamard(
     return result;
 }
 
+struct ggml_tensor * ggml_hadamard_scaled(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n,
+        struct ggml_tensor  * s_in,
+        struct ggml_tensor  * s_out) {
+    struct ggml_tensor * result = ggml_hadamard(ctx, a, n);
+    GGML_ASSERT(s_in  == NULL || (s_in->type  == GGML_TYPE_F32 && s_in->ne[0]  == a->ne[0]));
+    GGML_ASSERT(s_out == NULL || (s_out->type == GGML_TYPE_F32 && s_out->ne[0] == a->ne[0]));
+    result->src[1] = s_in;
+    result->src[2] = s_out;
+    return result;
+}
+
 // ggml_t16_matmul
 
 struct ggml_tensor * ggml_t16_matmul(
