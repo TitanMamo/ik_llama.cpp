@@ -723,6 +723,16 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ4_KS_R4> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_K2_T16> {
+    // MMQ's q8_1 y-layout arithmetic requires a 32-column block (qk*sizeof(q8_1_mmq)/
+    // (4*QK8_1*sizeof(int)) truncates 4.5 -> 4 at qk=16 and mis-strides y).  K2's trellis
+    // tile is 16 columns, so each loader thread decodes TWO tiles per 32-column block.
+    static constexpr int qk = 32;
+    static constexpr int qr = 2;
+    static constexpr int qi = 8;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ3_KS_R16> {
     static constexpr int qk = 32;   // block = 16 rows x 32 columns
     static constexpr int qr = 2;

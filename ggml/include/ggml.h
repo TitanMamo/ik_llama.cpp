@@ -498,6 +498,9 @@ extern "C" {
         GGML_TYPE_Q8_KV_R8   = 398,
         GGML_TYPE_Q8_K_R8    = 399,
         GGML_TYPE_COUNT,
+        // Virtual tag: never appears on a tensor. It exists only to select an MMQ
+        // instantiation for K2 t16 weights, whose payload is a 5-D I16 tensor.
+        GGML_TYPE_K2_T16,
     };
 
     // precision

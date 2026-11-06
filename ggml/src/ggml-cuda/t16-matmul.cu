@@ -7,6 +7,7 @@
 #include <vector>
 #include <mma.h>
 #include "t16-gemv.cuh"
+#include "quantize.cuh"
 
 using namespace nvcuda;
 
@@ -487,6 +488,17 @@ static bool k2_t16_int8_enabled() {
     return cached != 0;
 }
 
+// implemented in template-instances/mmq-instance-k2.cu (keeps mmq.cuh's templates out of this TU)
+void   k2_mmq_launch(ggml_backend_cuda_context & ctx, const char * wdata, const char * q8, float * dstf,
+                     int64_t k, int64_t rows, int64_t stride01, int64_t pad_cols, int64_t ncols, int64_t ne0,
+                     long long nb2);
+
+static bool k2_t16_mmq_enabled() {
+    static int cached = -1;
+    if (cached < 0) { const char * e = getenv("K2_T16_MMQ"); cached = (e != nullptr && e[0] == '1') ? 1 : 0; }
+    return cached != 0;
+}
+
 static bool k2_t16_f16acc_enabled() {
     static int cached = -1;
     if (cached < 0) {
@@ -746,6 +758,23 @@ void ggml_cuda_op_t16_matmul(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             if (K == 5) k2_t16_gemv_k5(nw, pf, grid, blkW, stream, tw, xf, yf, I, J, w->nb[1], w->nb[2]);
             else        k2_t16_gemv_k6(nw, pf, grid, blkW, stream, tw, xf, yf, I, J, w->nb[1], w->nb[2]);
         }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (n > 1 && k2_t16_mmq_enabled()) {
+        static bool traced_mmq = false;
+        if (!traced_mmq) { traced_mmq = true;
+            fprintf(stderr, "[k2] path=mmq K=%d I=%d J=%d n=%d\n", K, I, J, n); }
+        const int64_t kk  = int64_t(16)*I;
+        const int64_t pad = GGML_PAD(kk, MATRIX_ROW_PADDING);
+        // n*pad q8_1 blocks + slack for MMQ's x-padding (it reads up to mmq_x_max extra rows)
+        const size_t q8_bytes = size_t(n)*size_t(pad)*sizeof(block_q8_1)/QK8_1 + 65536;
+        ggml_cuda_pool_alloc<char> q8(ctx.pool(), q8_bytes);
+        quantize_mmq_q8_1_cuda((const float *) x->data, q8.get(), kk, n, 1, pad, GGML_TYPE_K2_T16, stream);
+        CUDA_CHECK(cudaGetLastError());
+        k2_mmq_launch(ctx, (const char *) w->data, q8.get(), (float *) dst->data,
+                      kk, int64_t(16)*J, int64_t(w->nb[1]/16), pad, n, int64_t(16)*J,
+                      (long long) w->nb[2]);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

@@ -1,0 +1,93 @@
+// K2 t16 trellis -> int8 MMQ tiles (loader + type traits).
+// Kept out of mmq.cuh so edits rebuild one TU instead of every MMQ instance.
+#pragma once
+#include "mmq.cuh"
+
+#ifndef K2_MMQ_NB2_DEFINED
+// nvcc treats `extern __device__` as a per-TU definition; the TU that owns it defines
+// K2_MMQ_NB2_DEFINED before including this header.
+extern __device__ long long g_k2_nb2;
+static __device__ __forceinline__ bool tbase_is_first() { return g_k2_nb2 > 0; }
+#endif
+
+// ---------------------------------------------------------------------------
+// K2 t16 (trellis) -> int8 MMQ tiles.
+//
+// The virtual type's column block is 16 (one trellis tile), so blocks_per_iter =
+// MMQ_ITER_K/16 = 16 and block_id = kbx0 + kqsx is exactly the input-tile index.
+// The trellis payload is [16K words, out/16, in/16]: the band for output row i is at
+// x + (i - i%16)*stride with stride = nb1/16, and the input tiles of that band are
+// strided by nb2 (a 5-D tensor, unlike R16's contiguous blocks), so nb2 is supplied
+// by the launcher through g_k2_nb2 (defined in mmq-instance-k2.cu).
+//
+// Weight values are the codebook's int8 requantisation: v = d_w * q_w with the single
+// global d_w = 0.0271743f written into every x_df slot (K2's alphabet is affine in an
+// integer, so there is no per-block scale and no zero point).
+// ---------------------------------------------------------------------------
+template <int mmq_y, int nwarps, bool need_check>
+static __device__ __forceinline__ void load_tiles_k2(
+        const char * __restrict__ x, int * __restrict__ x_tile,
+        const int & kbx0, const int & i_max, const int & stride, int blocks_per_ne00) {
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + WARP_SIZE*2);
+
+    constexpr int qstep = 8;                         // 32-column blocks per 256-column chunk
+    const int kqsx = threadIdx.x % qstep;
+    const int blk  = (kbx0 + kqsx) % blocks_per_ne00; // 32-column block = two 16-column tiles
+    const int K    = stride >> 1;                    // stride = nb1/16 = 2K bytes
+    const int nw   = 8*K;
+    const uint32_t * ta = (const uint32_t *)(x + (2*blk    )*g_k2_nb2);
+    const uint32_t * tb = (const uint32_t *)(x + (2*blk + 1)*g_k2_nb2);
+
+    #pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * WARP_SIZE/qstep) {
+        int i = i0 + threadIdx.y*(WARP_SIZE/qstep) + threadIdx.x/qstep;
+        if (need_check) i = min(i, i_max);
+
+        const int ir = i & 15;
+        uint32_t r[8];
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint32_t * p = (half == 0 ? ta : tb) + ((i - ir) >> 4) * (stride * 4);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint32_t packed = 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int k    = 4*q + j;
+                    const int tpos = c_k2_t16_inv_perm[16*k + ir];
+                    const int bpos = tpos*K + (K - 16) + 256*K;
+                    const int ih   = bpos >> 5;
+                    const int il   = (bpos + 15) >> 5;
+                    const int sh   = (il + 1)*32 - (bpos + 16);
+                    int ilw = il; if (ilw >= nw) ilw -= nw; if (ilw >= nw) ilw -= nw;
+                    int ihw = ih; if (ihw >= nw) ihw -= nw; if (ihw >= nw) ihw -= nw;
+                    const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
+                    // k2_t16_mul1 returns the decoded VALUE v (~+-3.45); the int8
+                    // requantisation is simply q = v / d_w with d_w = 0.0271743.
+                    const float v  = k2_t16_mul1((uint16_t)(w1 & 0xFFFFu));
+                    int qw = __float2int_rn(v * 36.7999f);
+                    qw = max(-127, min(127, qw));
+                    packed |= (uint32_t)(uint8_t)(int8_t)qw << (8*j);
+                }
+                r[half*4 + q] = packed;
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < 8; ++q) x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + 8*kqsx + q] = r[q];
+        if (i == 0 && kqsx == 0 && threadIdx.y == 0 && kbx0 == 0 && blockIdx.x == 0) {
+            printf("[k2 dump] r=%08x %08x %08x %08x | %08x %08x %08x %08x\n",
+                   r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        }
+        // one scale per 32-column block (8 per row), all the same global d_w
+        #pragma unroll
+        for (int sd = 0; sd < 8; ++sd) x_df[i*MMQ_MMA_TILE_X_K_Q8_0 + sd] = 0.0271743f;
+    }
+}
+
+template <int mmq_x, int mmq_y, int nwarps, bool need_check>
+struct mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, GGML_TYPE_K2_T16> {
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_k2<mmq_y, nwarps, need_check>;
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y, nwarps, MMQ_Q8_1_DS_LAYOUT_D4>;
+    static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<mmq_x, mmq_y, nwarps>;
+};

@@ -88,6 +88,9 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
         case GGML_TYPE_IQ3_KS_R16:
             mul_mat_q_case<GGML_TYPE_IQ3_KS_R16>(ctx, args, stream);
             break;
+        case GGML_TYPE_K2_T16:
+            mul_mat_q_case<GGML_TYPE_K2_T16>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ4_KSS:
             mul_mat_q_case<GGML_TYPE_IQ4_KSS>(ctx, args, stream);
             break;
