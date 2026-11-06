@@ -10,11 +10,17 @@ __device__ long long g_k2_nb2 = 0;
 #include "../t16-mmq-k2.cuh"
 
 
+// nb2 must be visible to the kernel that follows *on the same stream*: a host-side
+// cudaMemcpyToSymbol is not ordered against later launches, so with several tensors in
+// flight the next tensor overwrote it before the previous kernel ran (race).
+__global__ void k2_set_nb2_kernel(int v) { g_k2_nb2 = (long long) v; }
+
+
 void k2_mmq_launch(ggml_backend_cuda_context & ctx,
                    const char * wdata, const char * q8, float * dstf,
                    int64_t k, int64_t rows, int64_t stride01,
                    int64_t pad_cols, int64_t ncols, int64_t ne0, long long nb2) {
-    cudaMemcpyToSymbol(g_k2_nb2, &nb2, sizeof(nb2));
+    k2_set_nb2_kernel<<<1, 1, 0, ctx.stream()>>>(int(nb2));
     const mmq_args args = { wdata, q8, dstf, k, rows, stride01, pad_cols, ncols, ncols, ne0 };
     ggml_cuda_op_mul_mat_q(ctx, GGML_TYPE_K2_T16, args);
 }
