@@ -187,8 +187,10 @@ void k2_t16_gemv_kernel(const uint16_t * __restrict__ tr,
             }
         }
         const int k0 = 16 * i;
-        const half2 xa = __floats2half2_rn(x[k0 + 2 * p], x[k0 + 2 * p + 1]);
-        const half2 xb = __floats2half2_rn(x[k0 + 8 + 2 * p], x[k0 + 9 + 2 * p]);
+        const float2 va = *(const float2 *) (x + k0 + 2 * p);        // 2*17 even -> 8 B aligned
+        const float2 vb = *(const float2 *) (x + k0 + 8 + 2 * p);
+        const half2 xa = __floats2half2_rn(va.x, va.y);
+        const half2 xb = __floats2half2_rn(vb.x, vb.y);
         half2 f0[4], f1[4];
         if constexpr (K >= 6) {
             k2_dec8_p(K, ca, ca1, fq0, fq1, fq2, fq3, f0);
@@ -465,8 +467,10 @@ void k2_t16_gemv_r_kernel(const uint16_t * __restrict__ tr,
             }
         }
         const int k0 = 16 * i;
-        const half2 xa = __floats2half2_rn(x[k0 + 2 * p], x[k0 + 2 * p + 1]);
-        const half2 xb = __floats2half2_rn(x[k0 + 8 + 2 * p], x[k0 + 9 + 2 * p]);
+        const float2 va = *(const float2 *) (x + k0 + 2 * p);        // 2*17 even -> 8 B aligned
+        const float2 vb = *(const float2 *) (x + k0 + 8 + 2 * p);
+        const half2 xa = __floats2half2_rn(va.x, va.y);
+        const half2 xb = __floats2half2_rn(vb.x, vb.y);
 #pragma unroll
         for (int t = 0; t < R; ++t) {
             half2 f[4];
