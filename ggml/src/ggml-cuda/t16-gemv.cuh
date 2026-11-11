@@ -398,7 +398,9 @@ static bool k2_t16_slow() {
 }
 
 static int k2_t16_direct() {
-    return 1;   // direct-load decode was the measured winner (2026-10-23)
+    static int v = -2;
+    if (v == -2) { const char * e = getenv("K2_DIRECT"); v = e ? atoi(e) : 1; }
+    return v;   // direct-load decode was the measured winner (2026-10-23)
 }
 
 // multi-tile variant (R output tiles per block): the activation vector is loaded once per
@@ -529,7 +531,14 @@ void k2_t16_gemv_r_kernel(const uint16_t * __restrict__ tr,
 }
 
 static int k2_t16_rows() {
-    return 4;   // 4-row multi-tile: 324.1 t/s vs 8-row 287.2 and 2-row 314.3 (2026-10-23)
+    static int v = -2;
+    if (v == -2) { const char * e = getenv("K2_ROWS"); v = e ? atoi(e) : 2; }
+    // 2 -> the gemv4 kernel (2 output tiles per block, chunked prefetch).  The 2026-10-23 note
+    // (4-row 324.1 > 2-row 314.3 > 8-row 287.2) was measured on the 1.5B; re-swept 2026-11-11 on
+    // both sizes: 2 rows wins everywhere (3B tg128 100.7 -> 112.9, 1.5B 199 -> 205.7) because the
+    // 4-row kernel sits at 63/64 registers with one iteration of prefetch, and this GEMV is
+    // DRAM-latency bound (L1-hot probe: same instruction stream runs at 145 t/s).
+    return v;
 }
 
 static bool k2_t16_fast_enabled() {
