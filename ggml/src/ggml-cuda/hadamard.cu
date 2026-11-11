@@ -187,6 +187,72 @@ static __global__ void hadamard_f32_loop(const char * src, char * dst, int ne0,
     }
 }
 
+
+// Warp-per-transform: the smem version runs 64 threads with 7 __syncthreads() for a 128-point
+// Hadamard; this one needs no shared memory and no barriers.  Each lane holds 4 consecutive
+// values, the first two butterfly stages are in-register and the rest are __shfl_xor swaps.
+// Same stages in the same order => bit-identical results.
+template <int nh>
+static __global__ void hadamard_f32_warp(const char * src, char * dst, int ne0, int ne1,
+        size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3,
+        const float * __restrict__ s_in, const float * __restrict__ s_out) {
+    static_assert(nh == 128, "warp kernel covers the 128-point transform");
+    constexpr float ksqrt2 = 0.707106781f;
+    const int nc     = ne0/nh;
+    const int nrows  = nc*ne1;
+    const int warps  = blockDim.x >> 5;
+    const int warp   = threadIdx.x >> 5;
+    const int lane   = threadIdx.x & 31;
+    const int ii1    = blockIdx.x*warps + warp;
+    if (ii1 >= nrows) return;
+    const int i1 = ii1 / nc;
+    const int ic = ii1 % nc;
+    const int i2 = blockIdx.y;
+    const int i3 = blockIdx.z;
+
+    const float * x = (const float *)((const char *)src + i1*nb01 + i2*nb02 + i3*nb03) + ic*nh;
+          float * y = (      float *)((const char *)dst + i1*nb1  + i2*nb2  + i3*nb3)  + ic*nh;
+
+    const int b    = 4*lane;
+    const int soff = ic*nh + b;          // s_in/s_out are indexed from the row start
+    float a0 = x[b+0], a1 = x[b+1], a2 = x[b+2], a3 = x[b+3];
+    if (s_in != nullptr) {
+        a0 *= s_in[soff+0]; a1 *= s_in[soff+1]; a2 *= s_in[soff+2]; a3 *= s_in[soff+3];
+    }
+    // h = 1 then h = 2, entirely in registers
+    float u0 = a0 + a1, u1 = a0 - a1, u2 = a2 + a3, u3 = a2 - a3;
+    float v0 = u0 + u2, v1 = u1 + u3, v2 = u0 - u2, v3 = u1 - u3;
+    // h = 4 .. 64: partner lane = lane ^ (h/4)
+    #pragma unroll
+    for (int h = 4; h < nh; h <<= 1) {
+        const int  p = h >> 2;
+        const float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, p);
+        const float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, p);
+        const float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, p);
+        const float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, p);
+        if ((lane & p) == 0) {
+            v0 += o0; v1 += o1; v2 += o2; v3 += o3;
+        } else {
+            v0 = o0 - v0; v1 = o1 - v1; v2 = o2 - v2; v3 = o3 - v3;
+        }
+    }
+    float scale = ksqrt2;
+    #pragma unroll
+    for (int h = 2; h < nh; h <<= 1) scale *= ksqrt2;
+
+    float o0 = v0*scale, o1 = v1*scale, o2 = v2*scale, o3 = v3*scale;
+    if (s_out != nullptr) {
+        o0 *= s_out[soff+0]; o1 *= s_out[soff+1]; o2 *= s_out[soff+2]; o3 *= s_out[soff+3];
+    }
+    y[b+0] = o0; y[b+1] = o1; y[b+2] = o2; y[b+3] = o3;
+}
+
+static bool k2_had_warp_on() {
+    static int c = -1;
+    if (c < 0) { const char * e = getenv("K2_HAD_WARP"); c = !(e != nullptr && e[0] == '0'); }
+    return c != 0;
+}
+
 static void hadamard_f32_cuda(int nh, const char * x, char * y, int ne0, int ne1, int ne2, int ne3,
         size_t nb01, size_t nb02, size_t nb03, size_t nb1, size_t nb2, size_t nb3,
         const float * s_in, const float * s_out, cudaStream_t stream) {
@@ -195,7 +261,15 @@ static void hadamard_f32_cuda(int nh, const char * x, char * y, int ne0, int ne1
     dim3 num_blocks = dim3(nrows, ne2, ne3);
     switch (nh) {
         case  64: hadamard_f32< 64><<<num_blocks,  32, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
-        case 128: hadamard_f32<128><<<num_blocks,  64, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
+        case 128:
+            if (k2_had_warp_on()) {
+                const int nrows_w = nc*ne1;
+                hadamard_f32_warp<128><<<dim3((nrows_w + 3)/4, ne2, ne3), 128, 0, stream>>>(
+                        x, y, ne0, ne1, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out);
+            } else {
+                hadamard_f32<128><<<num_blocks,  64, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out);
+            }
+            break;
         case 256: hadamard_f32<256><<<num_blocks, 128, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
         case 512: hadamard_f32<512><<<num_blocks, 256, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
         case 1024: hadamard_f32<1024><<<num_blocks, 512, 0, stream>>>(x, y, ne0, nb01, nb02, nb03, nb1, nb2, nb3, s_in, s_out); break;
