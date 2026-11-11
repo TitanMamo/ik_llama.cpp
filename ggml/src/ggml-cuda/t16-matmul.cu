@@ -536,8 +536,9 @@ static __global__ void k2_decode_kernel(
         const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
         // byte sum in one dp4a (was 3 shifts + 3 ands + 3 adds): +2.0% pp512, 4/4 interleaved
         const int bs = __dp4a(xx, 0x01010101u, 0u);
+        // bs is a sum of four bytes (0..1020), so 0.2490196*bs - 127 lands exactly in
+        // [-127, 127]: the clamp below was dead code (removing it is bit-exact, worth ~2.4%)
         int qw = __float2int_rn(0.2490196f*bs - 127.0f);
-        qw = max(-127, min(127, qw));
 
         const int out = 16*j + ir;
         block_q8_0 * blk = (block_q8_0 *) dst + (size_t) out*nblk + (size_t)(in >> 5);
