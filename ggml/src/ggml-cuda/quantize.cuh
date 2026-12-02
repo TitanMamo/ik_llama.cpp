@@ -29,6 +29,10 @@ void quantize_mmq_q8_1_cuda(
     const float * x, void * vy, const int64_t kx0, const int64_t kx1, const int64_t channels, const int64_t kx0_padded,
     const ggml_type type_x, cudaStream_t stream);
 
+// When set, the next quantize_mmq_q8_1_cuda() applies H(x*su) before quantising (K2 weights live
+// in the Hadamard basis). NULL restores the plain behaviour.
+void k2_quantize_set_rot(const float * su);
+
 void quantize_mmq_q8_1_id_cuda(
     const float * x, void * vy, const char * row_mapping, const int64_t kx0, const int64_t kx1, const int64_t kx0_padded,
     const ggml_type type_x, cudaStream_t stream);

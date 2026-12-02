@@ -15,6 +15,7 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K 256
@@ -65,6 +66,8 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_Q6_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q8_0:
+            return MMQ_Q8_1_DS_LAYOUT_D4;
+        case GGML_TYPE_Q8_0_K2:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
             return MMQ_Q8_1_DS_LAYOUT_D2S6;
@@ -202,6 +205,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_Q5_1    : return MMQ_DP4A_TXS_Q8_1;
         case GGML_TYPE_Q6_0    : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q8_0    : return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_Q8_0_K2 : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_Q2_K    : return MMQ_DP4A_TXS_Q2_K;
         case GGML_TYPE_Q3_K    : return MMQ_DP4A_TXS_Q3_K;
         case GGML_TYPE_Q4_K    : return MMQ_DP4A_TXS_Q4_K;
@@ -268,6 +272,7 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
         case GGML_TYPE_Q5_1    : return MMQ_MMA_TILE_X_K_Q8_1;
         case GGML_TYPE_Q6_0    : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_Q8_0    : return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_Q8_0_K2 : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_Q2_K    : return MMQ_MMA_TILE_X_K_Q2_K;
         case GGML_TYPE_Q3_K    : return MMQ_MMA_TILE_X_K_Q3_K;
         case GGML_TYPE_Q4_K    : return MMQ_MMA_TILE_X_K_Q8_1;
@@ -846,6 +851,65 @@ template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinlin
         x_df[i*MMQ_MMA_TILE_X_K_Q8_0             + kbxd] = bxi->d;
 #else
         x_df[i*(2*WARP_SIZE/QI8_0) + i/(QI8_0/2) + kbxd] = bxi->d;
+#endif // INT8_MMA_AVAILABLE
+    }
+}
+
+// Identical to load_tiles_q8_0 except that the block carries no scale: K2's trellis alphabet has
+// one global d_w, so every tile slot gets that constant (same as t16-mmq-k2.cuh does for the
+// trellis path). The quant bytes are read exactly as for Q8_0.
+//
+// K2_D_W_Q8_0 is deliberately the fp16-rounded value the Q8_0 decode path stored (see common.cuh):
+// with it the decoded matmul is bit-identical to the old Q8_0 path.
+template <int mmq_y, int nwarps, bool need_check> static __device__ __forceinline__ void load_tiles_q8_0_k2(
+    const char * __restrict__ x, int * __restrict__ x_tile, const int & kbx0, const int & i_max, const int & stride, [[maybe_unused]] int blocks_per_ne00) {
+
+#ifdef INT8_MMA_AVAILABLE
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_tile + 2*WARP_SIZE);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0_K2, mmq_y);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // INT8_MMA_AVAILABLE
+
+    const int kbx  = threadIdx.x / QI8_0;
+    const int kqsx = threadIdx.x % QI8_0;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+        const block_q8_0_k2 * bxi = (const block_q8_0_k2 *)(x + i*stride) + kbx0 + kbx;
+
+#ifdef INT8_MMA_AVAILABLE
+        x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + 0         + threadIdx.x] = get_int_b2(bxi[0].qs,               kqsx);
+        x_qs[i*MMQ_MMA_TILE_X_K_Q8_0 + WARP_SIZE + threadIdx.x] = get_int_b2(bxi[WARP_SIZE/QI8_0].qs, kqsx);
+#else
+        x_qs[i*(2*WARP_SIZE + 1)     + 0         + threadIdx.x] = get_int_b2(bxi[0].qs,               kqsx);
+        x_qs[i*(2*WARP_SIZE + 1)     + WARP_SIZE + threadIdx.x] = get_int_b2(bxi[WARP_SIZE/QI8_0].qs, kqsx);
+#endif // INT8_MMA_AVAILABLE
+    }
+
+    const int blocks_per_tile_x_row = 2*WARP_SIZE / QI8_0;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0/2) {
+        int i = i0 + threadIdx.y * (QI8_0/2) + threadIdx.x / blocks_per_tile_x_row;
+
+        if (need_check) {
+            i = min(i, i_max);
+        }
+
+#ifdef INT8_MMA_AVAILABLE
+        x_df[i*MMQ_MMA_TILE_X_K_Q8_0             + kbxd] = K2_D_W_Q8_0;
+#else
+        x_df[i*(2*WARP_SIZE/QI8_0) + i/(QI8_0/2) + kbxd] = K2_D_W_Q8_0;
 #endif // INT8_MMA_AVAILABLE
     }
 }
@@ -4297,6 +4361,13 @@ struct mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, GGML_TYPE_Q8_0> {
 };
 
 template <int mmq_x, int mmq_y, int nwarps, bool need_check>
+struct mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, GGML_TYPE_Q8_0_K2> {
+    static constexpr load_tiles_mmq_t load_tiles   = load_tiles_q8_0_k2<mmq_y, nwarps, need_check>;
+    static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q8_0_q8_1_mma<mmq_x, mmq_y, nwarps, MMQ_Q8_1_DS_LAYOUT_D4>;
+    static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<mmq_x, mmq_y, nwarps>;
+};
+
+template <int mmq_x, int mmq_y, int nwarps, bool need_check>
 struct mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, GGML_TYPE_Q2_K> {
     static constexpr load_tiles_mmq_t load_tiles   = load_tiles_q2_K<mmq_y, nwarps, need_check>;
     static constexpr vec_dot_mmq_t    vec_dot_mma  = vec_dot_q2_K_q8_1_mma<mmq_x, mmq_y, nwarps>;
@@ -4545,7 +4616,89 @@ struct mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, GGML_TYPE_IQ5_KS_R4> {
     static constexpr vec_dot_mmq_t    vec_dot_dp4a = vec_dot_q8_0_q8_1_dp4a<mmq_x, mmq_y, nwarps>;
 };
 
-template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool fixup, bool has_tail>
+// -------------------------------------------------------------------------------------------------------------------------
+// K2 y-tile double buffering (software pipeline of the activation tile load)
+//
+// mul_mat_q copies the activation (y) tile twice per k-iteration, once per MMQ_ITER_K/2 half, and both
+// copies are fully exposed between barriers. The cycle probe in qat_tools/K2_MMQ_PROBE.md puts them at
+// 22.2 % of the kernel's cycles (load1 minus load_tiles = 11.1 %, load2 = 11.1 %), which is more than
+// load_tiles() itself (~17 %). Each copy is a flat, contiguous, 16-byte aligned move into shared memory,
+// so cp.async can perform it without occupying the warps that run the mma stream.
+//
+// The pipeline needs a second y buffer only: buffer A holds half 0 of iteration i while buffer B takes
+// half 1, and once the first vec_dot of iteration i has released buffer A it is refilled with half 0 of
+// iteration i+1. Two commit groups are in flight at most, so wait_group<1> after each commit waits for
+// the older half only.
+//
+// Gated to GGML_TYPE_Q8_0_K2: every other type keeps the original single buffer loop unchanged, so their
+// shared memory size, mmq_x selection and behaviour are untouched.
+//
+// MEASURED (2026-11-27, 7B k2_317, pp512 ub512, 5 interleaved pairs): opt-in double buffering is SLOWER
+// by 1.2% (2015.0 median vs 2039.0, ON slower in 5/5). mmq_x 128, smem 75,776 of 101,376 B; the extra
+// cp.async traffic and the commit/wait pairs cost more than the ~11% of cycles the y-tile load was
+// exposed for - with 1 CTA/SM and 8 warps the per-warp loads already overlap the other warps' dots.
+// So the default is OFF and K2_MMQ_DB=1 opts in (one binary, one env switch, for re-measurement).
+static bool k2_mmq_db_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("K2_MMQ_DB");
+        return e != nullptr && e[0] == '1' && e[1] == 0;
+    }();
+    return enabled;
+}
+
+template <ggml_type type>
+static constexpr __host__ __device__ bool k2_mmq_db_type() {
+    return type == GGML_TYPE_Q8_0_K2;
+}
+
+static __device__ __forceinline__ void mmq_cp_async_16(void * dst, const void * src) {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"((unsigned int) __cvta_generic_to_shared(dst)), "l"(src));
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(src);
+    NO_DEVICE_CODE;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+static __device__ __forceinline__ void mmq_cp_async_commit() {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.commit_group;");
+#else
+    NO_DEVICE_CODE;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+template <int n>
+static __device__ __forceinline__ void mmq_cp_async_wait_group() {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.wait_group %0;" : : "n"(n));
+#else
+    NO_DEVICE_CODE;
+#endif // CP_ASYNC_AVAILABLE
+}
+
+// One y half is mmq_x*MMQ_TILE_Y_K ints, contiguous in the quantized activation buffer and in shared
+// memory. It is copied with exactly the extent the synchronous path uses (rounded up to whole thread
+// rounds), so the bytes that land in shared memory are identical to the ones the old loop stores.
+template <int mmq_x, int nwarps>
+static __device__ __forceinline__ void mmq_load_y_tile_async(const int * __restrict__ src, int * __restrict__ dst) {
+    constexpr int n_int = ((mmq_x*MMQ_TILE_Y_K + nwarps*WARP_SIZE - 1)/(nwarps*WARP_SIZE))*(nwarps*WARP_SIZE);
+    static_assert(n_int % 4 == 0, "cp.async needs 16 byte vectors");
+    constexpr int n_vec = n_int/4;
+
+    const int tid = threadIdx.y*WARP_SIZE + threadIdx.x;
+
+#pragma unroll
+    for (int m = 0; m < n_vec; m += nwarps*WARP_SIZE) {
+        const int k = m + tid;
+        if (k < n_vec) {
+            mmq_cp_async_16(dst + 4*k, src + 4*k);
+        }
+    }
+}
+
+template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool fixup, bool has_tail, bool db>
 static __device__ void mul_mat_q_process_tile(
     const char * __restrict__ x, const char * __restrict__ yc, float * __restrict__ dst, float * __restrict__ tmp_fixup,
     const int & ne00, const int & ne01, const int & stride01, const int & ne10, const int & ne11, const int & stride11, const int & ne0,
@@ -4555,11 +4708,17 @@ static __device__ void mul_mat_q_process_tile(
     constexpr int              mmq_y      = get_mmq_y_device();
     constexpr load_tiles_mmq_t load_tiles = mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, type>::load_tiles;
 
+    constexpr bool k2_db = db && k2_mmq_db_type<type>();
+    static_assert(!db || k2_db, "the double buffered y tile is implemented for GGML_TYPE_Q8_0_K2 only");
+
+    constexpr int n_y_tiles  = k2_db ? 2 : 1;
+    constexpr int tile_y_int = GGML_PAD(mmq_x*(WARP_SIZE + WARP_SIZE/QI8_1), nwarps*WARP_SIZE);
+
     const int blocks_per_ne00 = ne00 / qk;
 
     extern __shared__ char data_mul_mat_q[];
     int * tile_y = (int *) data_mul_mat_q;
-    int * tile_x = tile_y + GGML_PAD(mmq_x*(WARP_SIZE + WARP_SIZE/QI8_1), nwarps*WARP_SIZE);
+    int * tile_x = tile_y + n_y_tiles*tile_y_int;
 
 #ifdef INT8_MMA_AVAILABLE
     constexpr vec_dot_mmq_t    vec_dot    = mmq_type_traits<mmq_x, mmq_y, nwarps, need_check, type>::vec_dot_mma;
@@ -4580,6 +4739,62 @@ static __device__ void mul_mat_q_process_tile(
 
     const int kb0_full_stop = has_tail ? min(kb0_stop, ne00/qk) : kb0_stop;
     int kb0 = kb0_start;
+
+    if constexpr (k2_db) {
+        // Source of y half <half> of k block <kb>, in ints: the same address arithmetic as the
+        // synchronous copies in the else branch.
+        const auto y_src = [&](const int kb, const int half) {
+            return y + stride11*(kb*(qk*sizeof(block_q8_1_mmq) / (4*QK8_1*sizeof(int))) + half*sizeof(block_q8_1_mmq)/sizeof(int));
+        };
+
+        // Two buffers with fixed roles: y_h0 always holds the first k half of an iteration, y_h1 the
+        // second one. y_h0 is released by the first vec_dot of iteration i and refilled with the first
+        // half of iteration i+1; y_h1 is released by the second vec_dot and refilled at the top of
+        // iteration i+1. No swapping, so the roles stay compile-time visible.
+        int * y_h0 = tile_y;
+        int * y_h1 = tile_y + tile_y_int;
+
+        // Prologue: first half of the first k-iteration. Skipped when this tile has no full iteration
+        // left (stream-k prologue with kb0_start mid-range) so that no copy is in flight if the tail
+        // block writes tile_y.
+        if (kb0 < kb0_full_stop) {
+            mmq_load_y_tile_async<mmq_x, nwarps>(y_src(kb0, 0), y_h0);
+        }
+        mmq_cp_async_commit();
+
+        for (; kb0 < kb0_full_stop; kb0 += blocks_per_iter) {
+            const bool has_next = kb0 + blocks_per_iter < kb0_full_stop;
+
+            // Second half of this k-iteration. y_h1 was released by the second vec_dot of the previous
+            // iteration, i.e. before the barrier that closed it.
+            mmq_load_y_tile_async<mmq_x, nwarps>(y_src(kb0, 1), y_h1);
+            mmq_cp_async_commit();
+
+            load_tiles(x + int64_t(stride01)*it*mmq_y, tile_x, kb0, tile_x_max_i, stride01, blocks_per_ne00);
+
+            mmq_cp_async_wait_group<1>(); // the first half of this iteration has landed ...
+            __syncthreads();              // ... and is visible to the CTA; also covers tile_x
+
+            vec_dot(tile_x, y_h0, sum, 0);
+
+            __syncthreads();
+
+            // First half of the next k-iteration into the buffer the vec_dot above just released. The
+            // commit is unconditional (empty group when there is no next iteration) so that the wait
+            // below always has two groups to order.
+            if (has_next) {
+                mmq_load_y_tile_async<mmq_x, nwarps>(y_src(kb0 + blocks_per_iter, 0), y_h0);
+            }
+            mmq_cp_async_commit();
+
+            mmq_cp_async_wait_group<1>(); // the second half of this iteration has landed ...
+            __syncthreads();              // ... and is visible to the CTA
+
+            vec_dot(tile_x, y_h1, sum, WARP_SIZE);
+
+            __syncthreads();
+        }
+    } else {
     for (; kb0 < kb0_full_stop; kb0 += blocks_per_iter) {
         load_tiles(x + int64_t(stride01)*it*mmq_y, tile_x, kb0, tile_x_max_i, stride01, blocks_per_ne00);
 
@@ -4614,6 +4829,7 @@ static __device__ void mul_mat_q_process_tile(
         vec_dot(tile_x, tile_y, sum, WARP_SIZE);
 
         __syncthreads();
+    }
     }
 
     if constexpr (has_tail) {
@@ -4650,7 +4866,7 @@ static __device__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool has_tail>
+template <ggml_type type, int mmq_x, int nwarps, bool need_check, bool has_tail, bool db>
 #if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
 #if defined(RDNA3) || defined(RDNA2)
     __launch_bounds__(WARP_SIZE*nwarps, 2)
@@ -4679,7 +4895,7 @@ static __global__ void mul_mat_q(
 #if (defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)) || __CUDA_ARCH__ < CC_VOLTA
     {
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
+        mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail, db>
             (x, yc, dst, tmp_fixup, ne00, ne01, stride01, ne10, ne11, stride11, ne0,
                 blockIdx.x, blockIdx.y, 0, (ne00 + qk - 1)/qk);
         return;
@@ -4707,7 +4923,7 @@ static __global__ void mul_mat_q(
         const int it = (kbc - jt*(blocks_per_ne00*nty)) / blocks_per_ne00; // i index of current tile.
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
+        mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail, db>
             (x, yc, dst, tmp_fixup, ne00, ne01, stride01, ne10, ne11, stride11, ne0,
              it, jt, kb0_start, kb0_stop);
 
@@ -4726,7 +4942,7 @@ static __global__ void mul_mat_q(
     const int it = (kbc - jt*(blocks_per_ne00*nty)) / blocks_per_ne00;
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
-    mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail>
+    mul_mat_q_process_tile<type, mmq_x, nwarps, need_check, fixup, has_tail, db>
         (x, yc, dst, tmp_fixup, ne00, ne01, stride01, ne10, ne11, stride11, ne0,
             it, jt, kb0_start, kb0_stop);
 }
@@ -4827,16 +5043,17 @@ struct mmq_args {
 };
 
 template<ggml_type type>
-static int mmq_get_shmem(const int mmq_x, const int mmq_y, const int cc) {
+static int mmq_get_shmem(const int mmq_x, const int mmq_y, const int cc, const bool db) {
     const tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(type, mmq_y);
     const int mmq_tile_x_k = mmq_get_mma_tile_x_k(type);
     const int shmem_x = int8_mma_available(cc) ? mmq_y*mmq_tile_x_k*sizeof(int) : txs.qs*sizeof(int) + txs.dm*sizeof(half2) + txs.sc*sizeof(int);
     const int shmem_y = mmq_x*sizeof(block_q8_1_mmq);
-    return shmem_x + GGML_PAD(shmem_y, MMQ_NWARPS*WARP_SIZE*sizeof(int));
+    const int n_y_tiles = db && k2_mmq_db_type<type>() ? 2 : 1;
+    return shmem_x + n_y_tiles*GGML_PAD(shmem_y, MMQ_NWARPS*WARP_SIZE*sizeof(int));
 }
 
-template <ggml_type type, int mmq_x, bool has_tail>
-static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+template <ggml_type type, int mmq_x, bool has_tail, bool db>
+static void launch_mul_mat_q_impl_db(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
@@ -4844,13 +5061,13 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     const dim3 block_dims(WARP_SIZE, MMQ_NWARPS, 1);
 
-    const int shmem = mmq_get_shmem<type>(mmq_x, mmq_y, cc);
+    const int shmem = mmq_get_shmem<type>(mmq_x, mmq_y, cc, db);
 
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
     static bool shmem_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!shmem_limit_raised[id]) {
-        CUDA_CHECK(cudaFuncSetAttribute(mul_mat_q<type, mmq_x, MMQ_NWARPS, false, has_tail>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
-        CUDA_CHECK(cudaFuncSetAttribute(mul_mat_q<type, mmq_x, MMQ_NWARPS, true, has_tail>,  cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
+        CUDA_CHECK(cudaFuncSetAttribute(mul_mat_q<type, mmq_x, MMQ_NWARPS, false, has_tail, db>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
+        CUDA_CHECK(cudaFuncSetAttribute(mul_mat_q<type, mmq_x, MMQ_NWARPS, true, has_tail, db>,  cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
         shmem_limit_raised[id] = true;
     }
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
@@ -4863,11 +5080,11 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     if (!use_stream_k) {
         if (args.ne01 % mmq_y == 0) {
             constexpr bool need_check = false;
-            mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_xy_tiling, block_dims, shmem, stream>>>
+            mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail, db><<<block_nums_xy_tiling, block_dims, shmem, stream>>>
                 (args.x, args.y, args.dst, nullptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
         } else {
             constexpr bool need_check = true;
-            mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_xy_tiling, block_dims, shmem, stream>>>
+            mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail, db><<<block_nums_xy_tiling, block_dims, shmem, stream>>>
                 (args.x, args.y, args.dst, nullptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
         }
         return;
@@ -4881,7 +5098,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     if (args.ne01 % mmq_y == 0) {
         constexpr bool need_check = false;
 
-        mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_mmq, block_dims, shmem, stream>>>
+        mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail, db><<<block_nums_mmq, block_dims, shmem, stream>>>
             (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
 
         mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_xy_tiling, block_dims, 0, stream>>>
@@ -4890,13 +5107,51 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     } else {
         constexpr bool need_check = true;
 
-        mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail><<<block_nums_mmq, block_dims, shmem, stream>>>
+        mul_mat_q<type, mmq_x, MMQ_NWARPS, need_check, has_tail, db><<<block_nums_mmq, block_dims, shmem, stream>>>
             (args.x, args.y, args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.stride01, args.ne10, args.ne11, args.stride11, args.ne0);
 
         mul_mat_q_stream_k_fixup<type, mmq_x, MMQ_NWARPS, need_check><<<block_nums_xy_tiling, block_dims, 0, stream>>>
             (args.dst, tmp_fixup.ptr, args.ne00, args.ne01, args.ne11, args.ne0, block_nums_mmq.x);
 
     }
+}
+
+// One-time diagnostic so a run's log shows which loop it took (and how much shared memory it asked for).
+static void k2_mmq_db_report(const bool on, const int mmq_x, const int shmem, const int smpbo) {
+    static bool reported = false;
+    if (reported) {
+        return;
+    }
+    reported = true;
+    if (on) {
+        fprintf(stderr, "[K2_MMQ_DB] y-tile double buffering ON: mmq_x %d, smem %d of %d B\n", mmq_x, shmem, smpbo);
+    } else {
+        fprintf(stderr, "[K2_MMQ_DB] y-tile double buffering DISABLED (K2_MMQ_DB=0, unaligned operands or no cp.async)\n");
+    }
+}
+
+// Host-side dispatch between the pipelined and the plain y-tile loop; only GGML_TYPE_Q8_0_K2 ever
+// reaches the pipelined one, all other types are pinned to db = false at compile time.
+template <ggml_type type, int mmq_x, bool has_tail>
+static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    if constexpr (k2_mmq_db_type<type>()) {
+        const int id  = ggml_cuda_get_device();
+        const int cc  = ggml_cuda_info().devices[id].cc;
+        // cp.async is Ampere and up, and it needs 16 byte aligned operands on both sides.
+        const bool can_db = k2_mmq_db_enabled() && cp_async_available(cc) &&
+            args.stride01 % 16 == 0 && args.stride11 % 4 == 0 &&
+            reinterpret_cast<uintptr_t>(args.x) % 16 == 0 && reinterpret_cast<uintptr_t>(args.y) % 16 == 0;
+        if (can_db) {
+            k2_mmq_db_report(true, mmq_x, mmq_get_shmem<type>(mmq_x, get_mmq_y_host(cc), cc, true),
+                             int(ggml_cuda_info().devices[id].smpbo));
+            launch_mul_mat_q_impl_db<type, mmq_x, has_tail, true>(ctx, args, stream);
+            return;
+        }
+        if (k2_mmq_db_enabled()) {
+            k2_mmq_db_report(false, mmq_x, 0, int(ggml_cuda_info().devices[id].smpbo));
+        }
+    }
+    launch_mul_mat_q_impl_db<type, mmq_x, has_tail, false>(ctx, args, stream);
 }
 
 template <ggml_type type, int mmq_x>
@@ -4919,6 +5174,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
 
     const int mmq_x_max = get_mmq_x_max_host(cc);
     const int mmq_y = get_mmq_y_host(cc);
+    const bool mmq_db = k2_mmq_db_type<type>() && k2_mmq_db_enabled();
     const int block_num_y = (args.ne01 + mmq_y - 1) / mmq_y;
     const bool use_stream_k = cc >= CC_VOLTA && cc < CC_OFFSET_AMD;
 
@@ -4928,7 +5184,7 @@ void mul_mat_q_case(ggml_backend_cuda_context & ctx, const mmq_args & args, cuda
     for (int mmq_x = 8; mmq_x <= mmq_x_max && nparts_best > 1; mmq_x += 8) {
         const int granularity = mmq_get_granularity_host(mmq_x, cc);
 
-        if (mmq_x % granularity != 0 || mmq_get_shmem<type>(mmq_x, mmq_y, cc) > smpbo) {
+        if (mmq_x % granularity != 0 || mmq_get_shmem<type>(mmq_x, mmq_y, cc, mmq_db) > smpbo) {
             continue;
         }
 
@@ -5007,6 +5263,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q5_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_1);
 extern DECL_MMQ_CASE(GGML_TYPE_Q6_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q8_0);
+extern DECL_MMQ_CASE(GGML_TYPE_Q8_0_K2);
 extern DECL_MMQ_CASE(GGML_TYPE_Q2_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q3_K);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_K);

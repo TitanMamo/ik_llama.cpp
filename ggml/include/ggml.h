@@ -463,6 +463,7 @@ extern "C" {
         GGML_TYPE_Q1_0_G128_R8 = 159, // 8-row repacked Q1_0_G128 (Bonsai), vec_dot_type = Q8_K128
         GGML_TYPE_PQ2_0_R8   = 160, // 8-row repacked PQ2_0 (Prism ternary)
         GGML_TYPE_PTQ1_0_R8  = 161, // 8-row repacked PTQ1_0 (Prism ternary, base-3)
+        GGML_TYPE_Q8_0_K2    = 162, // K2 decoded weights: 32 B of int8, the alphabet's single global scale is implicit
 
         GGML_TYPE_Q4_0_R8    = 202,
         GGML_TYPE_Q5_0_R4    = 206,
@@ -736,6 +737,7 @@ extern "C" {
         GGML_OP_T16_EMBED_GET_ROWS,
         GGML_OP_K2_DECODE,
 
+        GGML_OP_K2_SWIGLU,
         GGML_OP_COUNT,
     };
 
@@ -1180,6 +1182,20 @@ extern "C" {
         int                   n,
         struct ggml_tensor  * s_in,
         struct ggml_tensor  * s_out);
+
+    // K2: sin(gate*sv_g)-gated SwiGLU with both operands still in the Hadamard basis. Applies the
+    // output rotation and sv of each side, then silu(gate)*up, in ONE pass over the data.
+    GGML_API struct ggml_tensor * ggml_k2_swiglu(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate, struct ggml_tensor * sv_gate,
+            struct ggml_tensor  * up,   struct ggml_tensor * sv_up);
+    // Same as ggml_hadamard_scaled, but writes into a view of `a` (a must not be read afterwards).
+    GGML_API struct ggml_tensor * ggml_hadamard_scaled_inplace(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   n,
+            struct ggml_tensor  * s_in,
+            struct ggml_tensor  * s_out);
 
     GGML_API struct ggml_tensor * ggml_hadamard(
             struct ggml_context * ctx,

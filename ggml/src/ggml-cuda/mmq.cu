@@ -7,6 +7,10 @@
 
 #include "mmq.cuh"
 
+// The generated template-instances/ list has no file for Q8_0_K2 (and a new glob entry would be
+// missed by an already-configured build dir), so its explicit instantiation lives here.
+DECL_MMQ_CASE(GGML_TYPE_Q8_0_K2);
+
 void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type, const mmq_args & args) {
     auto stream = ctx.stream();
     switch (type) {
@@ -33,6 +37,9 @@ void ggml_cuda_op_mul_mat_q(ggml_backend_cuda_context & ctx, enum ggml_type type
             break;
         case GGML_TYPE_Q8_0:
             mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, args, stream);
+            break;
+        case GGML_TYPE_Q8_0_K2:
+            mul_mat_q_case<GGML_TYPE_Q8_0_K2>(ctx, args, stream);
             break;
         case GGML_TYPE_Q2_K:
             mul_mat_q_case<GGML_TYPE_Q2_K>(ctx, args, stream);
@@ -221,6 +228,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q6_0:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q8_0_K2:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_PQ2_0:
         case GGML_TYPE_Q4_K:

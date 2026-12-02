@@ -471,7 +471,7 @@ struct llm_build_context {
 
     //
     static ggml_tensor * llm_build_lora_mm(llama_context & lctx, ggml_context * ctx0,
-            ggml_tensor * w, ggml_tensor * cur);
+            ggml_tensor * w, ggml_tensor * cur, bool rot_out = true);
 
     static ggml_tensor * build_mla_output_gate(llama_context & lctx, ggml_context * ctx0,
             ggml_tensor * output, ggml_tensor * input, ggml_tensor * gate_w,

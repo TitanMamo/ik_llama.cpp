@@ -613,6 +613,25 @@ FILE * ggml_fopen(const char * fname, const char * mode) {
 
 static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 
+// K2 decoded weights: K2's trellis alphabet has one global scale for the whole pack, so a block
+// is just 32 quants. Only ever produced by the CUDA k2_decode op; this keeps the CPU backend able
+// to look at such a tensor. The scale is the value the Q8_0 path actually multiplied with: it
+// stored d_w = 0.0271743f as a half, and the loader converted it back, i.e. 0.0271759 (a 5.9e-5
+// difference - see K2_D_W_Q8_0 in ggml-cuda/common.cuh, which must stay identical to this).
+static void dequantize_row_q8_0_k2(const block_q8_0_k2 * restrict x, float * restrict y, int64_t k) {
+    static const int qk = QK8_0_K2;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < qk; ++j) {
+            y[i*qk + j] = x[i].qs[j]*0.0271759033203125f;
+        }
+    }
+}
+
 static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float * restrict x, size_t bx, const float * restrict y, size_t by, int nrc);
 static void ggml_vec_dot_f16(int n, float * restrict s, size_t bs, ggml_fp16_t * restrict x, size_t bx, ggml_fp16_t * restrict y, size_t by, int nrc);
 static void ggml_vec_dot_bf16(int n, float * restrict s, size_t bs, ggml_bf16_t * restrict x, size_t bx, ggml_bf16_t * restrict y, size_t by, int nrc);
@@ -857,6 +876,15 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
 #else
         .nrows                    = 1,
 #endif
+        .row_meta_size            = 0,
+    },
+    [GGML_TYPE_Q8_0_K2] = {
+        .type_name                = "q8_0_k2",
+        .blck_size                = QK8_0_K2,
+        .type_size                = sizeof(block_q8_0_k2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q8_0_k2,
+        .nrows                    = 1,
         .row_meta_size            = 0,
     },
     [GGML_TYPE_Q8_1] = {
@@ -4707,9 +4735,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "T16_MATMUL",
     "T16_MUL_MAT_ID",
     "T16_EMBED_GET_ROWS",
+    "K2_SWIGLU",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 116, "GGML_OP_COUNT != 116");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -4838,10 +4867,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ds4_comp(state, score, idx)",
     "t16_matmul(t,x)",
     "t16_embed_get_rows(w,s,i)",
-
+    "k2_swiglu(g,sg,u,su)",
 };
 
-static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
+static_assert(GGML_OP_COUNT == 116, "GGML_OP_COUNT != 116");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6684,10 +6713,11 @@ struct ggml_tensor * ggml_mul_multi_add(
 //static inline int popcount(uint32_t x) { return __builtin_popcount(x); }
 //#endif
 
-struct ggml_tensor * ggml_hadamard(
+static struct ggml_tensor * ggml_hadamard_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
-        int                   n) {
+        int                   n,
+        bool                  inplace) {
 
     GGML_ASSERT(n > 1);                    // no point in Hadamard transforms with less than 2 elements
     if (a->ne[0] % n != 0) {
@@ -6701,7 +6731,11 @@ struct ggml_tensor * ggml_hadamard(
     //GGML_ASSERT(a->ne[0] % n == 0);
     //GGML_ASSERT(popcount(n) == 1);         // must be a power of 2
 
-    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+    // in place: the op writes a view of its own source (the op stages through shared memory,
+    // so the read completes before the first write).  This removes a second tokens x ne0 f32
+    // tensor from the graph - at the head that copy is 1.19 GiB at -ub 2048.
+    struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a)
+                                          : ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
 
     result->op   = GGML_OP_HADAMARD;
     result->src[0] = a;
@@ -6711,21 +6745,50 @@ struct ggml_tensor * ggml_hadamard(
     return result;
 }
 
+struct ggml_tensor * ggml_hadamard(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n) {
+    return ggml_hadamard_impl(ctx, a, n, false);
+}
+
 struct ggml_tensor * ggml_k2_decode(
         struct ggml_context * ctx,
         struct ggml_tensor  * trellis) {
     GGML_ASSERT(trellis->type == GGML_TYPE_I16);
     GGML_ASSERT(trellis->ne[3] == 1);
-    GGML_ASSERT(ggml_is_contiguous(trellis));
     GGML_ASSERT(trellis->ne[0] % 16 == 0);
+    // the decoded row is 16*ne[2] values wide and a Q8_0_K2 block is 32 values: an odd ne[2]
+    // would make the row stride a fractional number of blocks (ggml_row_size only has a plain
+    // assert, which NDEBUG removes) and silently corrupt every row after the first.
+    GGML_ASSERT(trellis->ne[2] % 2 == 0);
+    GGML_ASSERT(ggml_is_contiguous(trellis));
 
-    // Q8_0: the trellis values are already a global-scale int8 alphabet, so a Q8_0 block
-    // (int8 + fp16 scale) reproduces them exactly as well as the trellis does, at
-    // 1.06 B/weight -- half of f16 -- and lets the fork's stock MMQ do the matmul.
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0,
+    // Q8_0_K2: the trellis values are already a global-scale int8 alphabet, so a 32-B block of
+    // plain quants reproduces them exactly as well as the trellis does - at 1 B/weight, half of
+    // f16, with every warp store exactly one aligned 32-B sector - and lets the fork's stock MMQ
+    // do the matmul (which reads the global d_w as a constant, see K2_D_W_Q8_0).
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0_K2,
             16*trellis->ne[2], 16*trellis->ne[1]);
     result->op     = GGML_OP_K2_DECODE;
     result->src[0] = trellis;
+    return result;
+}
+
+struct ggml_tensor * ggml_k2_swiglu(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate, struct ggml_tensor * sv_gate,
+        struct ggml_tensor  * up,   struct ggml_tensor * sv_up) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(gate, up));
+    GGML_ASSERT(sv_gate == NULL || (sv_gate->type == GGML_TYPE_F32 && sv_gate->ne[0] == gate->ne[0]));
+    GGML_ASSERT(sv_up   == NULL || (sv_up->type   == GGML_TYPE_F32 && sv_up->ne[0]   == gate->ne[0]));
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, gate->ne);
+    result->op     = GGML_OP_K2_SWIGLU;
+    result->src[0] = gate;
+    result->src[1] = sv_gate;
+    result->src[2] = up;
+    result->src[3] = sv_up;
     return result;
 }
 
@@ -6736,6 +6799,20 @@ struct ggml_tensor * ggml_hadamard_scaled(
         struct ggml_tensor  * s_in,
         struct ggml_tensor  * s_out) {
     struct ggml_tensor * result = ggml_hadamard(ctx, a, n);
+    GGML_ASSERT(s_in  == NULL || (s_in->type  == GGML_TYPE_F32 && s_in->ne[0]  == a->ne[0]));
+    GGML_ASSERT(s_out == NULL || (s_out->type == GGML_TYPE_F32 && s_out->ne[0] == a->ne[0]));
+    result->src[1] = s_in;
+    result->src[2] = s_out;
+    return result;
+}
+
+struct ggml_tensor * ggml_hadamard_scaled_inplace(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   n,
+        struct ggml_tensor  * s_in,
+        struct ggml_tensor  * s_out) {
+    struct ggml_tensor * result = ggml_hadamard_impl(ctx, a, n, true);
     GGML_ASSERT(s_in  == NULL || (s_in->type  == GGML_TYPE_F32 && s_in->ne[0]  == a->ne[0]));
     GGML_ASSERT(s_out == NULL || (s_out->type == GGML_TYPE_F32 && s_out->ne[0] == a->ne[0]));
     result->src[1] = s_in;

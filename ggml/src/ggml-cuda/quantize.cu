@@ -82,9 +82,36 @@ static __global__ void quantize_q8_1(const float * __restrict__ x, void * __rest
     reinterpret_cast<half&>(y[ib].ds.y) = sum;
 }
 
+// K2: the trellis weights live in the Hadamard basis, so every prefill matmul needs
+// H(x * su) before quantising. That pass reads and writes 8 B/column that this kernel then
+// re-reads anyway; folding it here moves zero extra bytes. The transform is the graph's own
+// warp kernel (h=1,2 in registers, h=4..64 by shfl_xor, 1/sqrt(128)), so the q8_1 blocks - and
+// therefore the logits - are bit-identical to the separate pass.
+static __device__ __forceinline__ void k2_rot128(float4 & v, const int lane) {
+    constexpr float ksqrt2 = 0.707106781f;
+    const float a0 = v.x, a1 = v.y, a2 = v.z, a3 = v.w;
+    const float u0 = a0 + a1, u1 = a0 - a1, u2 = a2 + a3, u3 = a2 - a3;
+    float v0 = u0 + u2, v1 = u1 + u3, v2 = u0 - u2, v3 = u1 - u3;
+    #pragma unroll
+    for (int h = 4; h < 128; h <<= 1) {
+        const int p = h >> 2;
+        const float o0 = __shfl_xor_sync(0xFFFFFFFFu, v0, p);
+        const float o1 = __shfl_xor_sync(0xFFFFFFFFu, v1, p);
+        const float o2 = __shfl_xor_sync(0xFFFFFFFFu, v2, p);
+        const float o3 = __shfl_xor_sync(0xFFFFFFFFu, v3, p);
+        if ((lane & p) == 0) { v0 += o0; v1 += o1; v2 += o2; v3 += o3; }
+        else                 { v0 = o0 - v0; v1 = o1 - v1; v2 = o2 - v2; v3 = o3 - v3; }
+    }
+    float sc = ksqrt2;
+    #pragma unroll
+    for (int h = 2; h < 128; h <<= 1) sc *= ksqrt2;
+    v.x = v0*sc; v.y = v1*sc; v.z = v2*sc; v.w = v3*sc;
+}
+
 template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_q8_1(
-    const float * __restrict__ x, void * __restrict__ vy, const int64_t kx0, const int64_t kx1, const int64_t kx0_padded) {
+    const float * __restrict__ x, void * __restrict__ vy, const int64_t kx0, const int64_t kx1, const int64_t kx0_padded,
+    const float * __restrict__ rot_su) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -106,7 +133,13 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t iqs = ix0 % (4*QK8_1);                                            // quant index in block
 
     // Load 4 floats per thread and calculate max. abs. value between them:
-    const float4 xi = ix0 < kx0 ? x4[(ix1*kx0 + ix0)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 xi = ix0 < kx0 ? x4[(ix1*kx0 + ix0)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (rot_su != nullptr && ix0 + 3 < kx0) {   // kx0 is 128-aligned: this is warp-uniform, and
+                                                // it keeps the zero padding beyond kx0 at zero
+        xi.x *= rot_su[ix0 + 0]; xi.y *= rot_su[ix0 + 1];
+        xi.z *= rot_su[ix0 + 2]; xi.w *= rot_su[ix0 + 3];
+        k2_rot128(xi, (int) (threadIdx.x & 31));
+    }
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -276,11 +309,20 @@ void quantize_row_q8_1_cuda(
     GGML_UNUSED(type_x);
 }
 
+static const float * g_k2_rot_su = nullptr;
+
+void k2_quantize_set_rot(const float * su) {
+    g_k2_rot_su = su;
+}
+
 void quantize_mmq_q8_1_cuda(
     const float * x, void * vy, const int64_t kx0, const int64_t kx1, const int64_t channels,
     const int64_t kx0_padded, const ggml_type type_x, cudaStream_t stream) {
 
     GGML_ASSERT(kx0_padded % (4*QK8_1) == 0);
+
+    // the fused rotation needs whole 128-value blocks inside one warp; every K2 width qualifies
+    const float * rot_su = (g_k2_rot_su != nullptr && kx0 % 128 == 0) ? g_k2_rot_su : nullptr;
 
     const int64_t block_num_x = (kx0_padded + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
     const dim3 num_blocks(block_num_x, kx1, channels);
@@ -288,15 +330,15 @@ void quantize_mmq_q8_1_cuda(
     switch (mmq_get_q8_1_ds_layout(type_x)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>
-                <<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx1, kx0_padded);
+                <<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx1, kx0_padded, rot_su);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>
-                <<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx1, kx0_padded);
+                <<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx1, kx0_padded, rot_su);
             break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6:
             quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6>
-                <<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx1, kx0_padded);
+                <<<num_blocks, block_size, 0, stream>>>(x, vy, kx0, kx1, kx0_padded, rot_su);
             break;
         default:
             GGML_ABORT("fatal error");

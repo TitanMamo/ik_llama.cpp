@@ -97,7 +97,9 @@ static __device__ __forceinline__ void load_tiles_k2(
                     const int sh  = (int)(ix >> 12);
                     const uint32_t w1 = k2_t16_fshr(p[ilw], p[ihw], (uint32_t) sh);
                     const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
-                    const int bs = (xx & 0xFFu) + ((xx >> 8) & 0xFFu) + ((xx >> 16) & 0xFFu) + (xx >> 24);
+                    // byte sum in ONE instruction: the four bytes of xx are the four
+                    // bit-plane contributions, so dp4a with all-ones is exactly the sum.
+                    const int bs = __dp4a(xx, 0x01010101u, 0u);
                     int qw = __float2int_rn(0.2490196f*bs - 127.0f);
                     qw = max(-127, min(127, qw));
                     packed |= (uint32_t)(uint8_t)(int8_t)qw << (8*j);

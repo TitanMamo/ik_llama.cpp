@@ -577,8 +577,13 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
     // count number of children and views
     // allocate other graph inputs and leafs first to avoid overwriting them
+    const bool k2_dbg = getenv("K2_ALLOC_DEBUG") != NULL;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
+        if (k2_dbg) {
+            fprintf(stderr, "ALLOC %-42s %9.2f MiB  op=%d\n", node->name,
+                    ggml_nbytes(node)/1048576.0, (int) node->op);
+        }
 
         // TODO: better way to add external dependencies
         // GGML_OP_NONE does not appear normally in the graph nodes, but is used by ggml-backend to add dependencies to

@@ -92,6 +92,7 @@ llm_build_context::llm_build_context(
         worst_case       (worst_case),
         cb               (cb),
         buf_compute_meta (buf_compute_meta_override ? *buf_compute_meta_override : lctx.buf_compute_meta) {
+
             // all initializations should be done in init()
 }
 
@@ -1077,7 +1078,8 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
           struct ggml_tensor * w,
-          struct ggml_tensor * cur) {
+          struct ggml_tensor * cur,
+          bool                 rot_out) {
     if (w->type == GGML_TYPE_I16) {
         // K2 (t16) trellis: y = sv * H_n( w_rot^T ( H_k(x * su) ) )
         const llama_k2_t16_side * k2 = lctx.model.k2_t16_scale(w);
@@ -1091,26 +1093,67 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         const int64_t out = w->ne[1]*16;
         GGML_ASSERT(cur->ne[0] == in);
         struct ggml_tensor * x = cur->type == GGML_TYPE_F32 ? cur : ggml_cast(ctx0, cur, GGML_TYPE_F32);
-        x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, k2->su, nullptr);   // H_k(x * su)
+        static const bool k2_skip_had = getenv("K2_SKIP_HAD") != nullptr;   // TIMING DIAGNOSTIC ONLY
+        static const bool k2_fuse_in  = getenv("K2_FUSE_IN")  == nullptr;   // default ON; =0 disables
+        // Decide the matmul path BEFORE the input rotation, because with the fusion the rotation
+        // happens inside the activation quantiser and no f32 copy is ever written.
+        static int decode_on = -1;
+        if (decode_on < 0) { const char * e = getenv("K2_T16_DECODE"); decode_on = (e && e[0] == '0') ? 0 : 1; }
+        static int64_t dec_max_mb = -1;
+        // Default stays 128 MB per tensor: raising it to 0 materialises the 545 MB output head as
+        // well, which measured +3.1% prefill at ub2048 (2,237 -> 2,306 t/s, see the note below) but
+        // grows the graph's COMPUTE BUFFER by 545 MB (313 -> 858 MiB at ub512, 1,244 -> 1,789 MiB
+        // at ub2048). Rejected on the box's no-more-VRAM rule - opt in with K2_DEC_MAX_MB=0.
+        if (dec_max_mb < 0) { const char * e = getenv("K2_DEC_MAX_MB"); dec_max_mb = e ? atoll(e) : 128; }
+        const size_t dec_bytes = (size_t) out * ((size_t) in / 32) * 32;   // Q8_0_K2 block
+        const bool dec_this = decode_on && x->ne[1] >= 128 &&
+                              (dec_max_mb == 0 || dec_bytes <= (size_t) dec_max_mb * 1024 * 1024);
+        const bool fuse_in = k2_fuse_in && dec_this && (in % 128 == 0);
+        if (!k2_skip_had && !fuse_in) {
+            x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, k2->su, nullptr);   // H_k(x * su)
+        }
         // For a prefill-sized batch, decode the trellis ONCE into a dense f16 matrix and run
         // an ordinary f16 matmul: the decode is per-weight work that otherwise repeats per
         // 128-token tile.  The buffer is per tensor (the graph allocator reuses it), and f16
         // is the decode's native output, so this is exact.
         {
-            static int decode_on = -1;
-            if (decode_on < 0) { const char * e = getenv("K2_T16_DECODE"); decode_on = (e && e[0] == '0') ? 0 : 1; }
             static bool traced_dec = false;
             if (!traced_dec) { traced_dec = true;
                 fprintf(stderr, "[k2 graph] decode_on=%d n=%lld -> %s\n", decode_on, (long long) x->ne[1],
                         (decode_on && x->ne[1] >= 128) ? "DECODE+Q8_0" : "t16_matmul"); }
-            if (decode_on && x->ne[1] >= 128) {
+            // K2_DEC_MAX_OUT caps which tensors are materialised: above this output width the
+            // t16 matmul is used instead. 0 = materialise everything (default). The decoded
+            // weights are the memory term (272 MiB at ub512 for the 7B), so capping the FFN
+            // trades prefill speed for buffer.
+            // Materialising a weight costs out x (in/32) x 32 bytes of compute buffer. The old
+            // 128 MB default kept the OUTPUT head on the t16 path (it is 545 MB as Q8_0_K2),
+            // which is a per-TOKEN-TILE cost: the t16 lane decodes the head's trellis once per
+            // 128-token tile, 4.4 ms each, i.e. 70 ms of an 895 ms ub-2048 pass (17.6 ms at
+            // ub 512). Measured 2026-12-01 (build-spark, 5 reps, p2048 -n 0):
+            //   cap 128: 2,237 t/s ub2048 / 1,970 ub512     cap 0: 2,306 / 2,042 (+3.1/+3.7%)
+            // The earlier note "leaving IT on the t16 path costs no speed at all" was measured
+            // at pp512 (4 tiles) and does not hold at a large ubatch. Cost: 545 MB of transient
+            // compute buffer (313 -> 858 MiB at ub512, 1,244 -> 1,789 MiB at ub2048).
+            // CAVEAT: the head then runs on MMQ instead of the t16 lane, so the logits are not
+            // bit-identical (those lanes have always differed in accumulation order: 6.7708 vs
+            // 6.7647 in an older note). PPL gate pending. K2_DEC_MAX_MB=128 restores the old way.
+            if (dec_this) {
                 struct ggml_tensor * w16 = ggml_k2_decode(ctx0, w);
                 x = ggml_mul_mat(ctx0, w16, x);              // z = w_rot^T x'
+                if (fuse_in) {
+                    // the quantiser rotates x by H and applies su itself (bit-identical)
+                    x->src[2] = k2->su;
+                    x->op_params[0] = 1;
+                }
             } else {
                 x = ggml_t16_matmul(ctx0, w, x);             // z = w_rot^T x'
             }
         }
-        x = ggml_hadamard_scaled(ctx0, x, (int) k2->block_size, nullptr, k2->sv);   // H_n(z) * sv
+        // In place: x is the matmul result and is read nowhere else. This is what removes the
+        // second tokens x ne0 f32 tensor (1.19 GiB at the head with -ub 2048).
+        if (!k2_skip_had && rot_out) {
+            x = ggml_hadamard_scaled_inplace(ctx0, x, (int) k2->block_size, nullptr, k2->sv);   // H_n(z) * sv
+        }
         GGML_ASSERT(x->ne[0] == out && x->ne[1] == cur->ne[1]);
         return x;
     }
@@ -1473,7 +1516,21 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         return cur;
     }
 
-    struct ggml_tensor * tmp = up ? llm_build_lora_mm(lctx, ctx, up, cur) : cur;
+    // K2 trellis FFN: gate and up share the same input and both outputs would be rotated by the
+    // same 128-block Hadamard. Defer both rotations into one SwiGLU pass (see ggml_k2_swiglu).
+    // ON by default (bit-identical to the unfused graph, +4 % prefill); K2_FFN_FUSE=0 disables.
+    static const bool k2_fuse = [](){ const char * e = getenv("K2_FFN_FUSE"); return !(e && e[0] == '0'); }();
+    const bool k2_pair = k2_fuse &&
+                         gate && up && gate->type == GGML_TYPE_I16 && up->type == GGML_TYPE_I16 &&
+                         !gate_b && !gate_s && !up_b && !up_s &&
+                         type_gate == LLM_FFN_PAR && type_op == LLM_FFN_SILU &&
+                         lctx.model.swiglu_limit(il, true) < 1e-6f &&  // the op applies no clamp
+                         // ne[1]*16 is the LOGICAL output width = the op's ne0 = the width the
+                         // deferred H_out+sv runs over (ne[2]*16 is the input width); a trellis
+                         // ne[0] is 16*K, i.e. neither of them.
+                         (gate->ne[1]*16) % 128 == 0 && (gate->ne[1] == up->ne[1]);
+    static const bool k2_notrans = getenv("K2_SWIGLU_NOTRANS") != nullptr;   // diagnostic
+    struct ggml_tensor * tmp = up ? llm_build_lora_mm(lctx, ctx, up, cur, !k2_pair || k2_notrans) : cur;
     cb(tmp, "ffn_up", il);
 
     if (up_b) {
@@ -1495,7 +1552,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 } break;
             case LLM_FFN_PAR:
                 {
-                    cur = llm_build_lora_mm(lctx, ctx, gate, cur);
+                    cur = llm_build_lora_mm(lctx, ctx, gate, cur, !k2_pair || k2_notrans);
                     cb(cur, "ffn_gate", il);
                 } break;
         }
@@ -1514,7 +1571,20 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         cur = tmp;
     }
 
-    if (type_gate == LLM_FFN_PAR &&
+    if (k2_pair) {
+        const auto * k2g = lctx.model.k2_t16_scale(gate);
+        const auto * k2u = lctx.model.k2_t16_scale(up);
+        cur = ggml_k2_swiglu(ctx, cur, k2g ? k2g->sv : nullptr, tmp, k2u ? k2u->sv : nullptr);
+        cur->op_params[0] = k2_notrans ? 1 : 0;
+        static bool traced = false;
+        if (!traced) { traced = true;
+            fprintf(stderr, "[k2 swiglu] il=%d %s: gate/up built with rot_out=%d (fused),"
+                    " op.ne0=%lld (=out) sv_g.ne0=%lld sv_u.ne0=%lld block=%lld dst_plain=%d\n", il,
+                    gate->name, k2_notrans ? 1 : 0, (long long) cur->ne[0],
+                    (long long) (k2g && k2g->sv ? k2g->sv->ne[0] : -1),
+                    (long long) (k2u && k2u->sv ? k2u->sv->ne[0] : -1),
+                    (long long) (k2g ? k2g->block_size : -1), (int) cur->op_params[0]); }
+    } else if (type_gate == LLM_FFN_PAR &&
        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || (type_op == LLM_FFN_GELU && !act_scales))) {
         cur = ggml_fused_mul_unary(ctx, cur, tmp, type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
                                                   type_op == LLM_FFN_RELU ? GGML_UNARY_OP_RELU : GGML_UNARY_OP_GELU);

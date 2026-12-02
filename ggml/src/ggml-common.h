@@ -250,6 +250,14 @@ typedef struct {
 } block_q8_0;
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
 
+// K2 trellis decode: the alphabet is affine in one integer per pack, so every block shares the
+// same global scale d_w and only the quants have to be stored. 32 B == one aligned 32-B sector.
+#define QK8_0_K2 32
+typedef struct {
+    int8_t qs[QK8_0_K2]; // quants, value = 0.0271743f * qs[i]
+} block_q8_0_k2;
+static_assert(sizeof(block_q8_0_k2) == QK8_0_K2, "wrong q8_0_k2 block size/padding");
+
 #define QK8_1 32
 typedef struct {
     GGML_SCALE_TYPE1(s, ds);

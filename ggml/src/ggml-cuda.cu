@@ -3778,6 +3778,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_T16_MATMUL:
             ggml_cuda_op_t16_matmul(ctx, dst);
             break;
+        case GGML_OP_K2_SWIGLU:
+            ggml_cuda_op_k2_swiglu(ctx, dst);
+            break;
         case GGML_OP_K2_DECODE:
             ggml_cuda_op_k2_decode(ctx, dst);
             break;
@@ -4129,7 +4132,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 GGML_CUDA_LOG_ERROR("%s: cannot compute %s: src0->ne[3] = %" PRId64 ", src1->ne[3] = %" PRId64 " - fallback to CPU\n", __func__, dst->name, dst->src[0]->ne[3], dst->src[1]->ne[3]);
                 return -1;
             } else {
+                if (dst->src[2] != nullptr && dst->op_params[0] == 1) {
+                    k2_quantize_set_rot((const float *) dst->src[2]->data);
+                }
                 i = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst, cgraph, i);
+                k2_quantize_set_rot(nullptr);
             }
             break;
         case GGML_OP_MUL_MAT_ID:
@@ -5051,6 +5058,11 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                     case GGML_TYPE_IQ4_KS_R16:
                     case GGML_TYPE_IQ5_KS_R16:
                         return true;
+                    case GGML_TYPE_Q8_0_K2:
+                        // This switch also covers MUL_MAT_ID and the fused up-gate ops, which have
+                        // no Q8_0_K2 case in mmvq/mmq_id and would abort there. Only the plain
+                        // MUL_MAT (the one the K2 decode feeds) is actually wired up.
+                        return op->op == GGML_OP_MUL_MAT;
                     default:
                         return false;
                 }
@@ -5148,6 +5160,10 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
         case GGML_OP_FAKE_CPY:
         case GGML_OP_ARGMAX:
             return true;
+        case GGML_OP_K2_SWIGLU:
+            // one warp per 128-value Hadamard block; both operands must be f32 and 128-aligned
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 && op->ne[0] % 128 == 0;
         case GGML_OP_HADAMARD: {
             if (!(op->op_params[0] == 64 || op->op_params[0] == 128 || op->op_params[0] == 256 || op->op_params[0] == 512 ||
                   op->op_params[0] == 1024 || op->op_params[0] == 2048 || op->op_params[0] == 4096)) return false;
@@ -5182,7 +5198,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
             if (w->type != GGML_TYPE_I16 || !ggml_is_contiguous(w) || w->ne[3] != 1) return false;
             const int K = (int) w->ne[0] / 16;
             if (K < 2 || K > 6 || (int) w->ne[0] != 16*K) return false;
-            if (op->type != GGML_TYPE_Q8_0) return false;
+            if (op->type != GGML_TYPE_Q8_0_K2) return false;
             if (op->ne[0] != 16*w->ne[2] || op->ne[1] != 16*w->ne[1]) return false;
             return true;
         }

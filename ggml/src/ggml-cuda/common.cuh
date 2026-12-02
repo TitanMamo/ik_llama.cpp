@@ -512,6 +512,21 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q8_0> {
     static constexpr int qi = QI8_0;
 };
 
+// K2 decoded weights: same block geometry as Q8_0 (32 q / 32 B), the scale is a global constant.
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_Q8_0_K2> {
+    static constexpr int qk = QK8_0_K2;
+    static constexpr int qr = QR8_0;
+    static constexpr int qi = QI8_0;
+};
+
+// The one global scale of the K2 trellis alphabet, at the precision the Q8_0 decode path actually
+// used: that path stored d_w = 0.0271743f as a half in every block, so the float that reached the
+// dot product was 0.0271759033203125f (5.9e-5 above the fp32 literal). Writing that exact value is
+// what keeps every decoded matmul bit-identical to the Q8_0 path, i.e. PPL exactly 7.0316 - do not
+// "clean it up" to 0.0271743f. The dequantisers below must use this same value.
+[[maybe_unused]] constexpr float K2_D_W_Q8_0 = 0.0271759033203125f; // == __half2float(__float2half(0.0271743f))
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_K> {
     static constexpr int qk = QK_K;

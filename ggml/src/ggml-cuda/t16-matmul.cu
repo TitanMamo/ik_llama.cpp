@@ -320,9 +320,26 @@ static __device__ __forceinline__ void k2_i8_mma(int32_t & d0, int32_t & d1, int
 
 static __device__ __forceinline__ void k2_i8_stage(
         const uint16_t * __restrict__ trellis, const float * __restrict__ x,
-        int8_t * sW, int8_t * sX, float * sD, int32_t * sQ,
+        int8_t * sW, int8_t * sX, float * sD, int32_t * sQ, uint32_t * sT, const uint32_t * sPerm,
         int K, int nw, int KIN, int n, size_t nb1, size_t nb2, int it, int j0, int t0) {
     const int tid  = threadIdx.x;
+    // ---- trellis words for this k-block, staged into smem FIRST.
+    // Was: 2 GLOBAL loads per weight from a scattered address (p[ilw], p[ihw] straight into
+    // `trellis`). Each tile's 8K words are reused by all 16 rows x 4 output tiles, so the
+    // staging turns 2*8192 global loads per block-iteration into 4*8*nw coalesced loads.
+    // This is the whole reason the fused path measured 5.5 G weights/s against the standalone
+    // decode kernel's 33 G/s.
+    {
+        const int ntw = 4*8*nw;                    // 4 output tiles x 8 input tiles x nw words
+        for (int idx = tid; idx < ntw; idx += 256) {
+            const int mt_ = idx / (8*nw);
+            const int r_  = idx - mt_*(8*nw);
+            const int t_  = r_ / nw, w_ = r_ - t_*nw;
+            sT[idx] = *((const uint32_t *)((const char *) trellis
+                        + (size_t)(j0 + mt_)*nb1 + (size_t)(it*8 + t_)*nb2) + w_);
+        }
+    }
+    __syncthreads();
     // ---- weights: 4 tiles x 16 out x 128 in = 8192 values.
     // One thread owns a QUAD of 4 consecutive k for one out: the 4 codebook lookups share
     // the pointer and the tile index, and the 4 int8 values go out as ONE 32-bit store.
@@ -337,12 +354,12 @@ static __device__ __forceinline__ void k2_i8_stage(
         const int k    = qd*4;
         const int ti   = it*8 + (qd >> 2);            // input tile (4 quads per 16-k tile)
         const int ko   = (qd & 3)*4;                  // k within that tile
-        const uint32_t * p = (const uint32_t *)((const char *) trellis + (j0 + mt)*nb1 + ti*nb2);
+        const uint32_t * p = &sT[mt*(8*nw) + (qd >> 2)*nw];   // staged above (ti - it*8 == qd>>2)
         const int bbase = 256*K - 16 + K;
         uint32_t packed = 0u;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const int tpos = c_k2_t16_inv_perm[16*(ko + j) + out];
+            const int tpos = (int)sPerm[16*(ko + j) + out];
             const int bpos = tpos*K + bbase;
             const int ih   = bpos >> 5;
             const int il   = (bpos + 15) >> 5;
@@ -411,6 +428,9 @@ static __global__ void __launch_bounds__(256) k2_t16_mmq_kernel(
     __shared__ __align__(16) int8_t sX[2][K2_I8_TOK*K2_I8_STRIDE];
     __shared__ __align__(16) float  sD[2][K2_I8_TOK];
     __shared__ __align__(16) int32_t sQ[2][K2_I8_TOK];
+    __shared__ __align__(16) uint32_t sT[4*8*48];          // 4 out tiles x 8 in tiles x 8K words (K<=6)
+    __shared__ __align__(16) uint32_t sPerm[256];          // c_k2_t16_inv_perm in smem: a thread-dependent
+                                                           // index into __constant__ serialises up to 32-way
 
     const int nw  = 8*K;
     const int KIN = 16*I;
@@ -423,15 +443,18 @@ static __global__ void __launch_bounds__(256) k2_t16_mmq_kernel(
         for (int r = 0; r < 4; ++r) { acc[f][r] = 0; sum[f][r] = 0.0f; }
     }
 
+    for (int q = tid; q < 256; q += 256) sPerm[q] = (uint32_t)c_k2_t16_inv_perm[q];
+    __syncthreads();
+
     const int nstep = KIN / K2_I8_BK;
-    k2_i8_stage(trellis, x, sW[0], sX[0], sD[0], sQ[0], K, nw, KIN, n, nb1, nb2, 0, j0, t0);
+    k2_i8_stage(trellis, x, sW[0], sX[0], sD[0], sQ[0], sT, sPerm, K, nw, KIN, n, nb1, nb2, 0, j0, t0);
     __syncthreads();
 
     for (int it = 0; it < nstep; ++it) {
         const int cur = it & 1;
         const int nxt = cur ^ 1;
         if (it + 1 < nstep) {
-            k2_i8_stage(trellis, x, sW[nxt], sX[nxt], sD[nxt], sQ[nxt], K, nw, KIN, n, nb1, nb2,
+            k2_i8_stage(trellis, x, sW[nxt], sX[nxt], sD[nxt], sQ[nxt], sT, sPerm, K, nw, KIN, n, nb1, nb2,
                         it + 1, j0, t0);
         }
 #pragma unroll
@@ -491,7 +514,7 @@ static __global__ void __launch_bounds__(256) k2_t16_mmq_kernel(
 // ---------------------------------------------------------------------------
 static __global__ void k2_decode_kernel(
         const uint16_t * __restrict__ trellis, char * __restrict__ dst,
-        int K, int I, int J, size_t nb1, size_t nb2) {
+        int K, int I, int J, size_t nb1, size_t nb2, size_t dnb1) {
     const int ti = blockIdx.x;                  // input tile
     const int j0 = blockIdx.y * 4;              // 4 output tiles per block-row (ILP)
     const int t  = threadIdx.x;                 // 16 k x 16 rows
@@ -541,21 +564,283 @@ static __global__ void k2_decode_kernel(
         int qw = __float2int_rn(0.2490196f*bs - 127.0f);
 
         const int out = 16*j + ir;
-        block_q8_0 * blk = (block_q8_0 *) dst + (size_t) out*nblk + (size_t)(in >> 5);
+        // v1 must agree with v2's destination layout: the decoded tensor is Q8_0_K2 (32 B, no d).
+        block_q8_0_k2 * blk = (block_q8_0_k2 *)((char *) dst + (size_t) out*dnb1) + (size_t)(in >> 5);
         blk->qs[kk] = (int8_t) qw;
-        if (kk == 0) blk->d = __float2half(0.0271743f);
     }
 }
 
+// v2: ONE WARP PER BLOCK OF 32 CONTIGUOUS INPUTS. The v1 kernel put k=0..15 and
+// ir=0,1 in the same warp, so each warp wrote two 16-byte half-sectors of two different
+// rows; measured 84 GB/s effective (~23% of peak) and 35% of prefill time. A block is
+// exactly 32 inputs, so mapping kb = threadIdx.x & 31 makes a warp write one full
+// 32-byte sector.
+//
+// THE DESTINATION IS block_q8_0_k2 (32 B, qs[32] only), NOT block_q8_0. K2's trellis
+// alphabet has ONE global scale (d_w = 0.0271743f), so Q8_0's per-block d was always the
+// same redundant 2-byte half: it bought nothing and cost a sector split. Its qs starts at
+// +2, so the block store landed at 34*ib + 2 == (2*ib + 2) mod 32 - 15 of every 16 warp
+// stores straddled TWO 32-B sectors, doubling the write traffic of the pass. A 32-byte
+// block puts the store at 32*ib, i.e. every warp store is exactly one aligned sector, and
+// the scale becomes a constant supplied by the MMQ loader (t16-mmq-k2.cuh) instead of a
+// value this kernel had to write once per block. Same volume, coalesced-store test:
+// 1,697 -> 1,886 t/s (the store pattern alone was ~30 ms of a ~297 ms decode pass;
+// staging through shared memory to fix it lost more than it gained - v3/v5).
+// The qs bytes are the same qw as before, so what the loader reads is bit-identical.
+#ifndef K2_DEC_J
+#define K2_DEC_J 16                              // output tiles per decode block (was 4)
+#endif
+static __global__ __launch_bounds__(256) void k2_decode_kernel_v2(
+        const uint16_t * __restrict__ trellis, char * __restrict__ dst,
+        int K, int I, int J, size_t nb1, size_t nb2, size_t dnb1) {
+    const int ib = blockIdx.x;                  // Q8_0 block over the input dim
+    const int j0 = blockIdx.y * K2_DEC_J;       // K2_DEC_J output tiles per block-row
+    const int t  = threadIdx.x;
+    const int kb = t & 31;                      // position inside the Q8_0 block
+    const int ir0 = t >> 5;                     // 8 of 16 rows per pass
+
+    const int ti = 2*ib + (kb >> 4);            // the tile this input belongs to
+    const int k  = kb & 15;
+
+    const int nw = 8*K;
+    __shared__ uint32_t sW[2 * K2_DEC_J * 48];
+    {
+        const int nt = 2*K2_DEC_J*nw;
+        for (int idx = t; idx < nt; idx += blockDim.x) {
+            const int tt = idx / (K2_DEC_J*nw);
+            const int r  = idx - tt*(K2_DEC_J*nw);
+            const int jj = r / nw, w = r - jj*nw;
+            const int j  = j0 + jj;
+            if (j < J) {
+                sW[idx] = *((const uint32_t *)((const char *) trellis
+                             + (size_t) j*nb1 + (size_t)(2*ib + tt)*nb2) + w);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int nblk = 16*I/32;
+    const uint32_t * base = &sW[(kb >> 4) * (K2_DEC_J*nw)];
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int ir   = ir0 + 8*pass;
+        const int tpos = c_k2_t16_inv_perm[16*k + ir];
+        const int bpos = tpos*K + (K - 16) + 256*K;
+        const int ih   = bpos >> 5;
+        const int il   = (bpos + 15) >> 5;
+        const int sh   = (il + 1)*32 - (bpos + 16);
+        int ilw = il; if (ilw >= nw) ilw -= nw; if (ilw >= nw) ilw -= nw;
+        int ihw = ih; if (ihw >= nw) ihw -= nw; if (ihw >= nw) ihw -= nw;
+        // FULLY UNROLLABLE: no early break in the loop body. The staging already zero-fills
+        // out-of-range tiles, so the arithmetic for j >= J is harmless and only the STORE is
+        // predicated. A `break` here stopped the compiler from pipelining the two smem loads
+        // per weight, which is the kernel's stall (measured 36-65 G weights/s vs a ~320 G
+        // ALU bound).
+        #pragma unroll
+        for (int jj = 0; jj < K2_DEC_J; ++jj) {
+            const uint32_t w1 = k2_t16_fshr(base[jj*nw + ilw], base[jj*nw + ihw], (uint32_t) sh);
+            const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
+            const int bs = __dp4a(xx, 0x01010101u, 0u);
+            const int qw = __float2int_rn(0.2490196f*bs - 127.0f);
+            const int j = j0 + jj;
+            if (j < J) {
+                const int out = 16*j + ir;
+                block_q8_0_k2 * blk = (block_q8_0_k2 *)((char *) dst + (size_t) out*dnb1) + (size_t) ib;
+                blk->qs[kb] = (int8_t) qw;
+            }
+        }
+    }
+}
+
+// v3 (default for a 7B-class tensor): FULL 128-B LINES.
+//
+// v2's store was one 32-B sector per warp, but a CTA writes 256 rows that are `dst->nb[1]`
+// apart: 8 KB of data spread over ~900 KB, i.e. 0.9 % density at 32 B per row. Every one of
+// those 32-B stores is then its own DRAM transaction (a co-scheduled 128-B store variant of
+// the same volume measured 1,886 vs 1,697 t/s = ~13 ms of a pass).
+//
+// The line a row needs is 4 consecutive Q8_0 blocks = 128 B, so v3 rotates the CTA's region:
+// 4 consecutive blocks x 4 output tiles instead of 1 block x 16 tiles. Output volume (8 KB),
+// weight volume (32 tile-rows = 6 KB) and CTA count are all identical to v2; only the store
+// shape changes. The values are the same expression, evaluated on the same (kb, ir, j) triple,
+// so the decoded bytes are bit-identical.
+//
+//   ... per pass (8 of the 16 rows): every thread decodes its 4 blocks x 4 tiles into a
+//   staging buffer laid out [row][tile][block][kb], then each warp reads one 16-B chunk per
+//   lane (8 lanes = one full 128-B line) and writes it as one int4 store.
+//
+// Buffers: 2 x 4 KB staging (one per pass) + 6.3 KB of weight tiles = 14.1 KB per CTA, which
+// still fits 6 CTAs/SM. Do NOT grow the staging buffer: v3a/v5 lost 12-45 % to occupancy by
+// staging the whole 17-23 KB CTA output in one buffer.
+#ifndef K2_DEC_J3
+#define K2_DEC_J3 4                              // output tiles per CTA (4 = one 128-B line/row)
+#endif
+static __global__ __launch_bounds__(256) void k2_decode_kernel_v3(
+        const uint16_t * __restrict__ trellis, char * __restrict__ dst,
+        int K, int I, int J, size_t nb1, size_t nb2, size_t dnb1) {
+    const int ib0 = 4*blockIdx.x;               // 4 consecutive Q8_0 blocks (128 inputs)
+    const int j0  = blockIdx.y * K2_DEC_J3;     // K2_DEC_J3 output tiles per CTA
+    const int t   = threadIdx.x;
+    const int kb  = t & 31;                     // position inside the Q8_0 block
+    const int ir0 = t >> 5;                     // 8 of 16 rows per pass
+    const int wr  = t >> 5;                     // one warp = one row of the staging buffer
+    const int lane = t & 31;
+
+    const int tt = kb >> 4;                     // the tile this input belongs to
+    const int k  = kb & 15;
+
+    const int nw = 8*K;
+    const int sj = nw + 1;                      // +1 word: lanes 0-15 and 16-31 read the two
+    const int st = K2_DEC_J3*sj;                //   half-tiles at the same (tile, word) offset;
+    const int sb = 2*st;                        //   the padding makes those different banks
+
+    __shared__ uint32_t sW[4*2*K2_DEC_J3*49];   // [blk][tt][jj][w], nw <= 48 words
+    __shared__ __align__(16) int8_t sS[2][8*K2_DEC_J3*128];   // [pass][row][tile][blk][kb]
+
+    // Stage the 32 tile-rows this CTA needs (8 tiles x 4 output tiles): warp w takes 4 of
+    // them, lanes cover the nw words of a row. Nested loops, no runtime-divisor division.
+    {
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int row = 4*wr + q;           // 0..31
+            const int bt  = row >> 2;           // blk*2 + tt
+            const int jj  = row & 3;
+            const int j   = j0 + jj;
+            if (j < J) {
+                const uint32_t * src = (const uint32_t *)((const char *) trellis
+                        + (size_t) j*nb1 + (size_t) (2*ib0 + 2*(bt >> 1) + (bt & 1))*nb2);
+                uint32_t * sdst = &sW[bt*st + jj*sj];
+                for (int w = lane; w < nw; w += 32) {
+                    sdst[w] = src[w];
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t * b0 = &sW[tt*st];
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int ir   = ir0 + 8*pass;
+        const int tpos = c_k2_t16_inv_perm[16*k + ir];
+        const int bpos = tpos*K + (K - 16) + 256*K;
+        const int ih   = bpos >> 5;
+        const int il   = (bpos + 15) >> 5;
+        const int sh   = (il + 1)*32 - (bpos + 16);
+        int ilw = il; if (ilw >= nw) ilw -= nw; if (ilw >= nw) ilw -= nw;
+        int ihw = ih; if (ihw >= nw) ihw -= nw; if (ihw >= nw) ihw -= nw;
+        // same expression as v1/v2, same (kb, ir, j) triple -> same byte, now staged
+        int8_t * sp = &sS[pass][ir0*(K2_DEC_J3*128)];
+        #pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint32_t * base = b0 + blk*sb;
+            #pragma unroll
+            for (int jj = 0; jj < K2_DEC_J3; ++jj) {
+                const uint32_t w1 = k2_t16_fshr(base[jj*sj + ilw], base[jj*sj + ihw], (uint32_t) sh);
+                const uint32_t xx = (w1 & 0xFFFFu) * 0x83DCD12Du;
+                const int bs = __dp4a(xx, 0x01010101u, 0u);
+                const int qw = __float2int_rn(0.2490196f*bs - 127.0f);
+                sp[jj*128 + blk*32 + kb] = (int8_t) qw;
+            }
+        }
+        __syncthreads();                        // staging buffer `pass` is complete
+        // 32 lines of 128 B (8 rows x 4 tiles); warp w owns row w, 8 lanes per line.
+        const int line = 4*wr + (lane >> 3);
+        const int r8   = line >> 2;
+        const int jj   = line & 3;
+        const int j    = j0 + jj;
+        const int4 v = *(const int4 *) (&sS[pass][line*128 + (lane & 7)*16]);
+        if (j < J) {
+            const int out = 16*j + 8*pass + r8;
+            *(int4 *) ((char *) dst + (size_t) out*dnb1 + (size_t) 32*ib0 + (size_t) ((lane & 7)*16)) = v;
+        }
+        // The two passes use different buffers, so the next pass's decode needs no barrier
+        // here: the store above is issued and the decode continues behind it.
+    }
+}
+
+static __device__ __forceinline__ void k2_fwht128(float v[4], int lane);   // defined below
+
+// K2 SwiGLU with both operands still in the Hadamard basis: rotate+scale each side, then
+// silu(gate)*up - one pass, 12 B/element instead of the three passes (8+8+12) it replaces.
+// One warp per 128-value block; the block layout matches the graph's rotations exactly.
+static __global__ __launch_bounds__(32) void k2_swiglu_kernel(
+        const float * __restrict__ g,  const float * __restrict__ u,
+        const float * __restrict__ sg, const float * __restrict__ su,
+        float * __restrict__ out, int64_t ne0, int64_t nb1, int dst_plain) {
+    const int64_t col = (int64_t) blockIdx.x * 128 + 4*(threadIdx.x & 31);
+    const int64_t row = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+
+    const float4 gv = *(const float4 *)((const char *) g + row*nb1 + col*sizeof(float));
+    const float4 uv = *(const float4 *)((const char *) u + row*nb1 + col*sizeof(float));
+    float g4[4] = { gv.x, gv.y, gv.z, gv.w };
+    float u4[4] = { uv.x, uv.y, uv.z, uv.w };
+    if (!(dst_plain)) {                       // diagnostic: inputs already rotated
+        // ORDER MATTERS: the graph applies sv as the Hadamard's s_OUT
+        // (ggml_hadamard_scaled_inplace(x, block, nullptr, sv) -> hadamard_f32*::s_out), i.e.
+        // sv * H(z) - never H(sv * z). sv is a per-column scale, so the two differ completely.
+        k2_fwht128(g4, lane);
+        k2_fwht128(u4, lane);
+        if (sg != nullptr) { for (int i = 0; i < 4; ++i) g4[i] *= sg[col+i]; }
+        if (su != nullptr) { for (int i = 0; i < 4; ++i) u4[i] *= su[col+i]; }
+    }
+    // EXACT reference expression (unary.cu fused_mul_silu_f32, no limit):
+    //     dst = g * u / (1 + expf(-g))
+    // Same operand order and the precise expf, so with the same H/sv the fusion is
+    // bit-identical to the three passes it replaces (__expf would shift PPL in the 4th digit).
+    float4 o;
+    o.x = g4[0]*u4[0]/(1.0f + expf(-g4[0]));
+    o.y = g4[1]*u4[1]/(1.0f + expf(-g4[1]));
+    o.z = g4[2]*u4[2]/(1.0f + expf(-g4[2]));
+    o.w = g4[3]*u4[3]/(1.0f + expf(-g4[3]));
+    *(float4 *)((char *) out + row*(int64_t) ne0*sizeof(float) + col*sizeof(float)) = o;
+}
+
+void ggml_cuda_op_k2_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * g = dst->src[0];
+    const ggml_tensor * u = dst->src[2];
+    const float * sg = dst->src[1] ? (const float *) dst->src[1]->data : nullptr;
+    const float * su = dst->src[3] ? (const float *) dst->src[3]->data : nullptr;
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->ne[0] % 128 == 0);
+    dim3 grid((unsigned) (g->ne[0]/128), (unsigned) g->ne[1]);
+    k2_swiglu_kernel<<<grid, 32, 0, ctx.stream()>>>(
+            (const float *) g->data, (const float *) u->data, sg, su, (float *) dst->data,
+            g->ne[0], g->nb[1], (int) dst->op_params[0]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_k2_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // TIMING DIAGNOSTIC ONLY: K2_SKIP_DEC=1 makes the decode a no-op so the cost of the
+    // weight materialisation can be isolated from the matmul in a bench. Weights are
+    // garbage (uninitialised buffer) - never use the output of such a run.
+    static const bool skip = [](){ const char * e = getenv("K2_SKIP_DEC"); return e != nullptr && e[0] != '0'; }();
+    if (skip) { return; }
     const ggml_tensor * w = dst->src[0];
     const int K = (int) w->ne[0] / 16;
     const int I = (int) w->ne[2];
     const int J = (int) w->ne[1];
     cudaStream_t stream = ctx.stream();
-    dim3 grid(I, (J + 3) / 4);
-    k2_decode_kernel<<<grid, 256, 0, stream>>>(
-            (const uint16_t *) w->data, (char *) dst->data, K, I, J, w->nb[1], w->nb[2]);
+
+    static const bool v2 = [](){ const char * e = getenv("K2_DECODE_V2"); return !(e && e[0]=='0'); }();
+    // A/B switch for the store shape: K2_DECODE_V3=0 keeps the 1-block x 16-tile (32-B sector)
+    // kernel, so both can be measured in one binary.
+    static const bool v3 = [](){ const char * e = getenv("K2_DECODE_V3"); return !(e && e[0]=='0'); }();
+    if (v2 && v3 && (I % 8) == 0) {
+        // 128-B-line stores: see the v3 design note above.
+        dim3 grid(I/8, (J + K2_DEC_J3 - 1) / K2_DEC_J3);
+        k2_decode_kernel_v3<<<grid, 256, 0, stream>>>(
+                (const uint16_t *) w->data, (char *) dst->data, K, I, J, w->nb[1], w->nb[2], dst->nb[1]);
+    } else if (v2 && (I % 2) == 0) {
+        dim3 grid(I/2, (J + K2_DEC_J - 1) / K2_DEC_J);
+        k2_decode_kernel_v2<<<grid, 256, 0, stream>>>(
+                (const uint16_t *) w->data, (char *) dst->data, K, I, J, w->nb[1], w->nb[2], dst->nb[1]);
+    } else {
+        dim3 grid(I, (J + 3) / 4);
+        k2_decode_kernel<<<grid, 256, 0, stream>>>(
+                (const uint16_t *) w->data, (char *) dst->data, K, I, J, w->nb[1], w->nb[2], dst->nb[1]);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

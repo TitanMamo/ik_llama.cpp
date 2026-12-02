@@ -14,6 +14,8 @@ class llama_moe_cache;
 #include <tuple>
 #include <set>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 
 struct llama_swa_window_view {
     int64_t w_view  = 0;
@@ -371,7 +373,9 @@ struct llama_context {
     struct llama_cparams        cparams;
     struct llama_sampling       sampling;
     struct llama_kv_cache       kv_self;
+
     struct llama_context      * mtp_target_ctx   = nullptr;
+
     struct llama_control_vector cvec;
 
     std::vector<float> scale_data;
