@@ -1518,8 +1518,14 @@ ggml_tensor * llm_build_context::llm_build_ffn(
 
     // K2 trellis FFN: gate and up share the same input and both outputs would be rotated by the
     // same 128-block Hadamard. Defer both rotations into one SwiGLU pass (see ggml_k2_swiglu).
-    // ON by default (bit-identical to the unfused graph, +4 % prefill); K2_FFN_FUSE=0 disables.
-    static const bool k2_fuse = [](){ const char * e = getenv("K2_FFN_FUSE"); return !(e && e[0] == '0'); }();
+    // +4 % prefill, bit-identical to the unfused graph — but the deferred rotation needs the
+    // k2_fwht128 revision the swiglu kernel was written against, and that revision is NOT in the
+    // tree (it went missing on 2026-12-01 when this file was truncated and the tail was restored
+    // from HEAD). With HEAD's fwht the fused path produces garbage: llama-perplexity reads 138,671
+    // on 2 chunks of the 7B vs 5.2064 unfused. So the fusion is OPT-IN until the fwht is restored.
+    //   K2_FFN_FUSE=1  -> fused (WRONG until the fwht is fixed)
+    //   (default)      -> unfused, correct
+    static const bool k2_fuse = [](){ const char * e = getenv("K2_FFN_FUSE"); return e && e[0] == '1'; }();
     const bool k2_pair = k2_fuse &&
                          gate && up && gate->type == GGML_TYPE_I16 && up->type == GGML_TYPE_I16 &&
                          !gate_b && !gate_s && !up_b && !up_s &&
